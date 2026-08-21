@@ -23,8 +23,8 @@ Add the following values to your env file.
 Code:
 File: .env.local
 ```
-NEXT_PUBLIC_SUPABASE_URL=https://pyuiezywvwgfnuyaakzo.supabase.co
-NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=sb_publishable_NbWG7uDbVdgGfdM_oxQPGA_hBT9vd8_
+NEXT_PUBLIC_SUPABASE_URL=https://your-project.supabase.co
+NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=your-publishable-key-here
 ```
 
 4. Check out more UI components

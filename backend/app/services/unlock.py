@@ -12,18 +12,19 @@ from datetime import datetime, timezone
 
 from supabase import Client
 
+from app.db_utils import execute_async
+
 
 async def check_and_unlock(user_id: str, db: Client) -> bool:
     """
     Returns True if chat was just unlocked or was already unlocked.
     Returns False if conditions are not yet met.
     """
-    result = (
+    result = await execute_async(
         db.table("profiles")
         .select("entry_count, first_entry_at, chat_unlocked")
         .eq("id", user_id)
         .maybe_single()
-        .execute()
     )
 
     if not result.data:
@@ -53,7 +54,7 @@ async def check_and_unlock(user_id: str, db: Client) -> bool:
         return False
 
     # Both conditions met — unlock permanently
-    db.table("profiles").update({"chat_unlocked": True}).eq("id", user_id).execute()
+    await execute_async(db.table("profiles").update({"chat_unlocked": True}).eq("id", user_id))
     return True
 
 
@@ -62,12 +63,11 @@ async def get_unlock_progress(user_id: str, db: Client) -> dict:
     Returns unlock progress for the LockedOverlay UI component.
     Example: { entry_count: 5, days_elapsed: 3, unlocked: false }
     """
-    result = (
+    result = await execute_async(
         db.table("profiles")
         .select("entry_count, first_entry_at, chat_unlocked")
         .eq("id", user_id)
         .maybe_single()
-        .execute()
     )
 
     if not result.data:

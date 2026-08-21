@@ -1,7 +1,13 @@
 "use client";
 
 import { useState } from "react";
-import { api, type Entry, type AmplificationQuestion } from "@/lib/api";
+import {
+  api,
+  isAnalysisFailure,
+  type AnalysisFailure,
+  type Entry,
+  type AmplificationQuestion,
+} from "@/lib/api";
 
 interface Props {
   onComplete: (entry: Entry) => void;
@@ -22,6 +28,7 @@ export default function EntryForm({ onComplete }: Props) {
   const [text, setText] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [analysisFailure, setAnalysisFailure] = useState<AnalysisFailure | null>(null);
   const [success, setSuccess] = useState(false);
 
   // Amplification state
@@ -35,6 +42,7 @@ export default function EntryForm({ onComplete }: Props) {
 
     setLoading(true);
     setError(null);
+    setAnalysisFailure(null);
 
     try {
       // Step 1: Submit raw text
@@ -60,8 +68,7 @@ export default function EntryForm({ onComplete }: Props) {
           entry_id: result.entry_id,
           personal_associations: {},
         });
-        onComplete(finalEntry);
-        resetForm();
+        handleCompletedAnalysis(finalEntry);
       }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Something went wrong");
@@ -82,8 +89,7 @@ export default function EntryForm({ onComplete }: Props) {
         entry_id: entryId,
         personal_associations: finalAssociations,
       });
-      onComplete(finalEntry);
-      resetForm();
+      handleCompletedAnalysis(finalEntry);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Something went wrong");
     } finally {
@@ -91,11 +97,22 @@ export default function EntryForm({ onComplete }: Props) {
     }
   }
 
+  function handleCompletedAnalysis(finalEntry: Entry) {
+    if (isAnalysisFailure(finalEntry.analysis)) {
+      setAnalysisFailure(finalEntry.analysis);
+      setError(finalEntry.analysis.message);
+      return;
+    }
+    onComplete(finalEntry);
+    resetForm();
+  }
+
   function resetForm() {
     setText("");
     setEntryId(null);
     setQuestions([]);
     setAssociations({});
+    setAnalysisFailure(null);
     setStep("input");
     setSuccess(true);
     setTimeout(() => setSuccess(false), 3000);
@@ -161,7 +178,7 @@ export default function EntryForm({ onComplete }: Props) {
             disabled={loading}
             style={{ flex: 1, minWidth: 150 }}
           >
-            {loading ? "Analysing with Gemma..." : "Submit & Interpret"}
+            {loading ? "Analysing with Gemini…" : analysisFailure ? "Retry analysis" : "Submit & Interpret"}
           </button>
           <button
             type="button"
@@ -249,13 +266,32 @@ export default function EntryForm({ onComplete }: Props) {
       </div>
 
       {error && (
-        <p style={{
+        <div style={{
           color: "#f87171", fontSize: 13, padding: "10px 14px",
           background: "rgba(248,113,113,0.1)", borderRadius: 8,
           border: "1px solid rgba(248,113,113,0.3)",
         }}>
-          {error}
-        </p>
+          <p role="alert" style={{ margin: 0 }}>{error}</p>
+          {analysisFailure?.retryable && entryId && (
+            <button
+              type="button"
+              onClick={() => void handleAmplifySubmit(false)}
+              disabled={loading}
+              style={{
+                marginTop: 10,
+                border: 0,
+                background: "transparent",
+                color: "#fecaca",
+                padding: 0,
+                font: "inherit",
+                fontWeight: 700,
+                cursor: "pointer",
+              }}
+            >
+              {loading ? "Retrying…" : "Retry analysis"}
+            </button>
+          )}
+        </div>
       )}
 
       {success && (

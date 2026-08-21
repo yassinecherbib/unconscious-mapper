@@ -119,7 +119,9 @@ Speak as a voice, not a report.
 
 ---
 The ego speaks now:
-"{user_message}"
+--- BEGIN USER MESSAGE ---
+{user_message}
+--- END USER MESSAGE ---
 
 Respond as the voice within — grounded entirely in the history above.
 """

@@ -1,51 +1,45 @@
-"""
-POST /entries       — create a new journal entry + amplification questions
-POST /entries/amplify — submit personal association answers, run full extraction
-GET  /entries       — list all entries for the authenticated user
-GET  /entries/{id}  — retrieve a single entry with full analysis
+"""Two-step entry creation, amplification, and retry-safe analysis finalization."""
 
-Full pipeline (POST /entries):
-  1. Rate-limit check
-  2. Insert raw entry (analysis = null)
-  3. Run amplification → return questions to frontend immediately
-     (frontend shows questions; user can skip)
-
-POST /entries/amplify completes the pipeline:
-  4. Fetch last 5 entries for previous context summary
-  5. Format personal associations block (if user answered)
-  6. Call Gemma extraction service → validated AnalysisResult
-  7. Update entry with analysis JSONB
-  8. Upsert symbol co-occurrence edges
-  9. Run integration risk check (psychedelic / low-ego meditation)
- 10. Increment profile entry_count; set first_entry_at if first entry
- 11. Run unlock check
- 12. Every 7 entries → run complex detection
- 13. Check season shift → maybe run longitudinal analysis
- 14. Return full entry with analysis
-"""
+import json
+import logging
 from datetime import datetime, timezone
 from time import perf_counter
+from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel, Field
 from supabase import Client
 
-from app.dependencies import check_rate_limit, get_current_user, get_db_client
-from app.services.analysis import run_extraction
-from app.services.edges import upsert_edges
-from app.services.unlock import check_and_unlock
-from app.services.amplification import get_amplification_questions, format_personal_associations
-from app.services.integration import run_integration_risk
+from app.config import settings
+from app.db_utils import execute_async
+from app.dependencies import check_rate_limit, check_rate_limit_v2, get_current_user, get_db_client
+from app.models import AnalysisFailure
+from app.services.amplification import format_personal_associations, get_amplification_questions
+from app.services.analysis import AnalysisServiceError, run_extraction
 from app.services.complexes import detect_and_store_complexes
+from app.services.edges import upsert_edges
+from app.services.integration import run_integration_risk
 from app.services.longitudinal import maybe_run_longitudinal
-
+from app.services.unlock import check_and_unlock
 
 router = APIRouter()
+_logger = logging.getLogger("uvicorn.error")
+
+AI_CONSENT_VERSION = "google-free-tier-2026-08-22"
 
 
-def _log_timing(stage: str, started_at: float, entry_id: str | None = None) -> None:
-    suffix = f" entry_id={entry_id}" if entry_id else ""
-    print(f"[timing] {stage}{suffix} elapsed={perf_counter() - started_at:.2f}s")
+def _log_event(stage: str, started_at: float, **fields: Any) -> None:
+    _logger.info(
+        json.dumps(
+            {
+                "event": "entry_processing",
+                "stage": stage,
+                "latency_ms": round((perf_counter() - started_at) * 1000),
+                **fields,
+            },
+            sort_keys=True,
+        )
+    )
 
 
 class EntryCreate(BaseModel):
@@ -56,7 +50,10 @@ class EntryCreate(BaseModel):
 class AmplifyBody(BaseModel):
     entry_id: str
     personal_associations: dict[str, str] = Field(default_factory=dict)
-    # answers: {symbol: user's answer} — empty dict = user skipped
+
+
+class ConsentAccept(BaseModel):
+    version: str
 
 
 def _clean_personal_associations(answers: dict[str, str]) -> dict[str, str]:
@@ -69,31 +66,172 @@ def _clean_personal_associations(answers: dict[str, str]) -> dict[str, str]:
 
 def _build_previous_summary(entries: list[dict]) -> str:
     lines = []
-    for e in entries:
-        analysis = e.get("analysis")
-        if isinstance(analysis, dict) and "jungian_summary" in analysis:
-            lines.append(f"Entry {e['id']}: {analysis['jungian_summary']}")
-    return "\n".join(lines) if lines else ""
+    for entry in entries:
+        analysis = entry.get("analysis")
+        if isinstance(analysis, dict) and analysis.get("jungian_summary"):
+            lines.append(f"Entry {entry['id']}: {analysis['jungian_summary']}")
+    return "\n".join(lines)
+
+
+def _relevant_saved_associations(raw_text: str, rows: list[dict]) -> dict[str, str]:
+    lowered_text = raw_text.casefold()
+    return {
+        str(row["symbol"]): str(row["meaning"])
+        for row in rows
+        if row.get("symbol")
+        and row.get("meaning")
+        and str(row["symbol"]).casefold() in lowered_text
+    }
+
+
+def _rpc_row(data: Any) -> dict:
+    if isinstance(data, list) and data:
+        return data[0] if isinstance(data[0], dict) else {}
+    return data if isinstance(data, dict) else {}
+
+
+async def _consent_status(user_id: str, db: Client) -> dict[str, Any]:
+    result = await execute_async(
+        db.table("profiles")
+        .select("ai_processing_consent_at, ai_processing_consent_version")
+        .eq("id", user_id)
+        .maybe_single()
+    )
+    profile = result.data or {}
+    return {
+        "consented": bool(profile.get("ai_processing_consent_at"))
+        and profile.get("ai_processing_consent_version") == AI_CONSENT_VERSION,
+        "version": AI_CONSENT_VERSION,
+        "accepted_at": profile.get("ai_processing_consent_at"),
+    }
+
+
+async def _require_ai_consent(user_id: str, db: Client) -> None:
+    status = await _consent_status(user_id, db)
+    if not status["consented"]:
+        raise HTTPException(
+            status_code=428,
+            detail={
+                "code": "ai_consent_required",
+                "message": "Accept the AI processing disclosure before submitting an entry.",
+                "version": AI_CONSENT_VERSION,
+            },
+        )
+
+
+async def _fetch_entry(entry_id: str, user_id: str, db: Client) -> dict:
+    result = await execute_async(
+        db.table("entries").select("*").eq("id", entry_id).eq("user_id", user_id).maybe_single()
+    )
+    if not result.data:
+        raise HTTPException(status_code=404, detail="Entry not found")
+    return result.data
+
+
+async def _store_failure(
+    entry_id: str,
+    user_id: str,
+    failure: AnalysisFailure,
+    db: Client,
+) -> dict:
+    await execute_async(
+        db.rpc(
+            "store_entry_analysis_failure",
+            {
+                "p_user_id": user_id,
+                "p_entry_id": entry_id,
+                "p_failure": failure.model_dump(),
+            },
+        )
+    )
+    return await _fetch_entry(entry_id, user_id, db)
 
 
 async def _run_complex_detection_background(user_id: str, db: Client) -> None:
     started_at = perf_counter()
     try:
         await detect_and_store_complexes(user_id, db)
-    except Exception as exc:
-        print(f"[entries] complex detection failed in background: {exc}")
-    finally:
-        _log_timing("complex_detection_background", started_at)
+        outcome = "success"
+    except Exception:
+        outcome = "failure"
+    _log_event("complex_detection_background", started_at, outcome=outcome)
 
 
 async def _run_longitudinal_background(user_id: str, db: Client) -> None:
     started_at = perf_counter()
     try:
         await maybe_run_longitudinal(user_id, db)
-    except Exception as exc:
-        print(f"[entries] longitudinal check failed in background: {exc}")
-    finally:
-        _log_timing("longitudinal_background", started_at)
+        outcome = "success"
+    except Exception:
+        outcome = "failure"
+    _log_event("longitudinal_background", started_at, outcome=outcome)
+
+
+async def _run_integration_background(
+    entry_id: str,
+    user_id: str,
+    raw_text: str,
+    entry_type: str,
+    analysis: dict,
+    db: Client,
+) -> None:
+    started_at = perf_counter()
+    try:
+        risk = await run_integration_risk(
+            raw_text=raw_text,
+            entry_type=entry_type,
+            jungian_summary=analysis.get("jungian_summary", ""),
+            ego_strength_signal=analysis.get("ego_strength_signal"),
+            user_id=user_id,
+            db=db,
+        )
+        if risk:
+            await execute_async(
+                db.rpc(
+                    "attach_entry_integration_risk",
+                    {
+                        "p_user_id": user_id,
+                        "p_entry_id": entry_id,
+                        "p_risk": risk,
+                    },
+                )
+            )
+        outcome = "success"
+    except Exception:
+        outcome = "failure"
+    _log_event("integration_background", started_at, entry_id=entry_id, entry_type=entry_type, outcome=outcome)
+
+
+@router.get("/ai-consent")
+async def get_ai_consent(
+    user=Depends(get_current_user),
+    db: Client = Depends(get_db_client),
+):
+    return await _consent_status(user.id, db)
+
+
+@router.post("/ai-consent")
+async def accept_ai_consent(
+    body: ConsentAccept,
+    user=Depends(get_current_user),
+    db: Client = Depends(get_db_client),
+):
+    if body.version != AI_CONSENT_VERSION:
+        raise HTTPException(status_code=409, detail="The disclosure has changed. Please review it again.")
+    accepted_at = datetime.now(timezone.utc).isoformat()
+    result = await execute_async(
+        db.table("profiles")
+        .update(
+            {
+                "ai_processing_consent_at": accepted_at,
+                "ai_processing_consent_version": AI_CONSENT_VERSION,
+            }
+        )
+        .eq("id", user.id)
+    )
+    if not result.data:
+        raise HTTPException(status_code=500, detail="Could not save AI processing consent")
+    return {"consented": True, "version": AI_CONSENT_VERSION, "accepted_at": accepted_at}
 
 
 @router.post("", status_code=201)
@@ -102,56 +240,53 @@ async def create_entry(
     user=Depends(get_current_user),
     db: Client = Depends(get_db_client),
 ):
-    """
-    Step 1 of 2: Store entry, run amplification pre-analysis.
-    Returns entry_id + amplification questions (may be empty if no ambiguous symbols).
-    Frontend shows the questions; user answers or skips, then calls POST /entries/amplify.
-    """
     request_started_at = perf_counter()
-    check_rate_limit(user.id)
+    await _require_ai_consent(user.id, db)
+    await check_rate_limit(user.id)
 
-    # Insert raw entry
-    stage_started_at = perf_counter()
-    insert_result = (
-        db.table("entries")
-        .insert({
-            "user_id": user.id,
-            "raw_text": body.raw_text,
-            "entry_type": body.entry_type,
-            "analysis": None,
-        })
-        .execute()
+    insert_result = await execute_async(
+        db.table("entries").insert(
+            {
+                "user_id": user.id,
+                "raw_text": body.raw_text,
+                "entry_type": body.entry_type,
+                "analysis": None,
+            }
+        )
     )
     if not insert_result.data:
         raise HTTPException(status_code=500, detail="Failed to create entry")
 
-    entry = insert_result.data[0]
-    entry_id: str = entry["id"]
-    _log_timing("create_entry.insert", stage_started_at, entry_id)
-
-    # Run amplification — get questions to surface to the user
-    questions = []
-    stage_started_at = perf_counter()
+    entry_id = insert_result.data[0]["id"]
+    known_result = await execute_async(
+        db.table("personal_symbols").select("symbol, meaning").eq("user_id", user.id)
+    )
     try:
-        # Fetch known personal symbols from prior amplification sessions
-        known_result = (
-            db.table("personal_symbols")
-            .select("symbol, meaning")
-            .eq("user_id", user.id)
-            .execute()
+        questions = await get_amplification_questions(
+            body.raw_text,
+            body.entry_type,
+            {row["symbol"]: row["meaning"] for row in known_result.data or []},
         )
-        known = {row["symbol"]: row["meaning"] for row in known_result.data or []}
-        questions = await get_amplification_questions(body.raw_text, body.entry_type, known)
-    except Exception as exc:
-        print(f"[entries] amplification questions failed for {entry_id}: {exc}")
-    finally:
-        _log_timing("create_entry.amplification", stage_started_at, entry_id)
-        _log_timing("create_entry.total", request_started_at, entry_id)
-
-    return {
-        "entry_id": entry_id,
-        "amplification_questions": questions,
-    }
+    except Exception:
+        questions = []
+        _log_event(
+            "amplification",
+            request_started_at,
+            entry_id=entry_id,
+            entry_type=body.entry_type,
+            model=settings.analysis_model,
+            outcome="fallback",
+            error_category="unexpected",
+        )
+    _log_event(
+        "create_entry",
+        request_started_at,
+        entry_id=entry_id,
+        entry_type=body.entry_type,
+        model=settings.analysis_model,
+        outcome="success",
+    )
+    return {"entry_id": entry_id, "amplification_questions": questions}
 
 
 @router.post("/amplify", status_code=200)
@@ -161,167 +296,134 @@ async def amplify_entry(
     user=Depends(get_current_user),
     db: Client = Depends(get_db_client),
 ):
-    """
-    Step 2 of 2: Run full extraction with optional personal associations.
-    This completes the full pipeline and returns the entry with analysis.
-    """
     request_started_at = perf_counter()
+    await _require_ai_consent(user.id, db)
+    await check_rate_limit_v2(user.id, "amplify")
 
-    # Fetch the raw entry
-    stage_started_at = perf_counter()
-    entry_result = (
-        db.table("entries")
-        .select("id, user_id, raw_text, entry_type, analysis, created_at")
-        .eq("id", body.entry_id)
-        .eq("user_id", user.id)
-        .maybe_single()
-        .execute()
-    )
-    if not entry_result.data:
-        raise HTTPException(status_code=404, detail="Entry not found")
-
-    entry = entry_result.data
+    entry = await _fetch_entry(body.entry_id, user.id, db)
     entry_id = entry["id"]
     raw_text = entry["raw_text"]
     entry_type = entry["entry_type"]
     existing_analysis = entry.get("analysis")
-    _log_timing("amplify_entry.fetch_entry", stage_started_at, entry_id)
-
     if isinstance(existing_analysis, dict) and not existing_analysis.get("error"):
-        _log_timing("amplify_entry.idempotent_return", request_started_at, entry_id)
+        _log_event("amplify_idempotent", request_started_at, entry_id=entry_id, entry_type=entry_type)
         return entry
 
-    # Fetch previous context
-    stage_started_at = perf_counter()
-    prev_result = (
+    previous_result = await execute_async(
         db.table("entries")
         .select("id, analysis")
         .eq("user_id", user.id)
         .neq("id", entry_id)
         .order("created_at", desc=True)
         .limit(5)
-        .execute()
     )
-    previous_summary = _build_previous_summary(prev_result.data or [])
-    _log_timing("amplify_entry.previous_context", stage_started_at, entry_id)
+    previous_entries = previous_result.data or []
+    previous_entry_ids = {str(item["id"]) for item in previous_entries}
 
-    # Format personal associations block
-    personal_associations_block = ""
-    clean_associations = _clean_personal_associations(body.personal_associations)
-    if clean_associations:
-        personal_associations_block = format_personal_associations(clean_associations)
+    saved_result = await execute_async(
+        db.table("personal_symbols").select("symbol, meaning").eq("user_id", user.id)
+    )
+    associations = _relevant_saved_associations(raw_text, saved_result.data or [])
+    current_associations = _clean_personal_associations(body.personal_associations)
+    if current_associations:
+        rows = [
+            {"user_id": user.id, "symbol": symbol, "meaning": meaning}
+            for symbol, meaning in current_associations.items()
+        ]
+        await execute_async(
+            db.table("personal_symbols").upsert(rows, on_conflict="user_id,symbol")
+        )
+        associations.update(current_associations)
 
-        # Persist new personal symbol definitions
-        stage_started_at = perf_counter()
-        try:
-            rows = [
-                {"user_id": user.id, "symbol": sym, "meaning": meaning}
-                for sym, meaning in clean_associations.items()
-            ]
-            if rows:
-                upsert_res = db.table("personal_symbols").upsert(rows, on_conflict="user_id,symbol").execute()
-                if not upsert_res.data:
-                    print(f"[entries] personal_symbols upsert returned no data for user {user.id}")
-        except Exception as exc:
-            print(f"[entries] personal_symbols upsert failed: {exc}")
-        finally:
-            _log_timing("amplify_entry.personal_symbols_upsert", stage_started_at, entry_id)
-
-    # ── Main extraction ──
-    analysis_dict: dict | None = None
-    symbol_names: list[str] = []
-
-    stage_started_at = perf_counter()
     try:
         result = await run_extraction(
             raw_text=raw_text,
             entry_type=entry_type,
-            previous_entries_summary=previous_summary,
-            personal_associations=personal_associations_block,
+            previous_entries_summary=_build_previous_summary(previous_entries),
+            personal_associations=format_personal_associations(associations),
+            previous_entry_ids=previous_entry_ids,
         )
-        analysis_dict = result.model_dump()
-        symbol_names = [s.name for s in result.symbols]
-    except Exception as exc:
-        print(f"[entries] extraction failed for {entry_id}: {exc}")
-        analysis_dict = {"error": "parse_failed"}
-    finally:
-        _log_timing("amplify_entry.extraction", stage_started_at, entry_id)
-
-    # ── Integration risk check ──
-    if analysis_dict and not analysis_dict.get("error"):
-        stage_started_at = perf_counter()
-        try:
-            risk = await run_integration_risk(
-                raw_text=raw_text,
-                entry_type=entry_type,
-                jungian_summary=analysis_dict.get("jungian_summary", ""),
-                ego_strength_signal=analysis_dict.get("ego_strength_signal"),
-                user_id=user.id,
-                db=db,
-            )
-            if risk:
-                analysis_dict["integration_risk"] = risk
-        except Exception as exc:
-            print(f"[entries] integration risk failed for {entry_id}: {exc}")
-        finally:
-            _log_timing("amplify_entry.integration_risk", stage_started_at, entry_id)
-
-    # ── Store analysis ──
-    stage_started_at = perf_counter()
-    update_res = db.table("entries").update({"analysis": analysis_dict}).eq("id", entry_id).execute()
-    if not update_res.data:
-        raise HTTPException(status_code=500, detail="Failed to store analysis in database")
-    entry = update_res.data[0]
-    _log_timing("amplify_entry.store_analysis", stage_started_at, entry_id)
-
-    # ── Upsert symbol edges ──
-    if symbol_names and not analysis_dict.get("error"):
-        stage_started_at = perf_counter()
-        await upsert_edges(
-            user_id=user.id, 
-            entry_id=entry_id, 
-            symbol_names=symbol_names, 
-            emotions=analysis_dict.get("emotions", []),
-            db=db
+    except AnalysisServiceError as exc:
+        failed_entry = await _store_failure(entry_id, user.id, exc.failure, db)
+        _log_event(
+            "amplify_entry",
+            request_started_at,
+            entry_id=entry_id,
+            entry_type=entry_type,
+            model=settings.analysis_model,
+            outcome="failure",
+            error_category=exc.category,
         )
-        _log_timing("amplify_entry.symbol_edges", stage_started_at, entry_id)
+        return failed_entry
+    except Exception:
+        failure = AnalysisFailure(
+            error="analysis_failed",
+            retryable=True,
+            message="Analysis could not finish. Your entry is saved and can be retried.",
+        )
+        failed_entry = await _store_failure(entry_id, user.id, failure, db)
+        _log_event(
+            "amplify_entry",
+            request_started_at,
+            entry_id=entry_id,
+            entry_type=entry_type,
+            model=settings.analysis_model,
+            outcome="failure",
+            error_category="unexpected",
+        )
+        return failed_entry
 
-    # ── Update profile counters atomically ──
-    stage_started_at = perf_counter()
-    rpc_res = db.rpc("increment_profile_entry_count", {"p_user_id": user.id}).execute()
-    if not rpc_res.data:
-        raise HTTPException(status_code=500, detail="Failed to update user profile entry count")
-    _log_timing("amplify_entry.profile_increment", stage_started_at, entry_id)
-    
-    profile_data = rpc_res.data
-    if isinstance(profile_data, list) and len(profile_data) > 0:
-        profile_data = profile_data[0]
-        
-    if isinstance(profile_data, dict):
-        new_count = profile_data.get("entry_count", 1)
-    else:
-        new_count = 1
+    analysis = result.model_dump()
+    finalize_result = await execute_async(
+        db.rpc(
+            "finalize_entry_analysis",
+            {
+                "p_user_id": user.id,
+                "p_entry_id": entry_id,
+                "p_analysis": analysis,
+            },
+        )
+    )
+    finalize_data = _rpc_row(finalize_result.data)
+    entry = await _fetch_entry(entry_id, user.id, db)
+    if not finalize_data.get("finalized"):
+        _log_event("amplify_race_return", request_started_at, entry_id=entry_id, entry_type=entry_type)
+        return entry
 
-    # ── Unlock check ──
-    stage_started_at = perf_counter()
+    await upsert_edges(
+        user_id=user.id,
+        entry_id=entry_id,
+        symbol_names=[symbol.name for symbol in result.symbols],
+        emotions=analysis.get("emotions", []),
+        db=db,
+    )
     try:
         await check_and_unlock(user.id, db)
-    except Exception as exc:
-        print(f"[entries] unlock check failed: {exc}")
-    finally:
-        _log_timing("amplify_entry.unlock_check", stage_started_at, entry_id)
+    except Exception:
+        _log_event("unlock_check", request_started_at, entry_id=entry_id, outcome="failure")
 
-    # ── Complex detection every 7 entries ──
-    stage_started_at = perf_counter()
-    if new_count % 7 == 0 and not analysis_dict.get("error"):
+    entry_count = int(finalize_data.get("entry_count") or 1)
+    background_tasks.add_task(
+        _run_integration_background,
+        entry_id,
+        user.id,
+        raw_text,
+        entry_type,
+        analysis,
+        db,
+    )
+    if entry_count % 7 == 0:
         background_tasks.add_task(_run_complex_detection_background, user.id, db)
+    background_tasks.add_task(_run_longitudinal_background, user.id, db)
 
-    # ── Season-triggered longitudinal analysis ──
-    if not analysis_dict.get("error"):
-        background_tasks.add_task(_run_longitudinal_background, user.id, db)
-    _log_timing("amplify_entry.background_scheduling", stage_started_at, entry_id)
-    _log_timing("amplify_entry.total", request_started_at, entry_id)
-
+    _log_event(
+        "amplify_entry",
+        request_started_at,
+        entry_id=entry_id,
+        entry_type=entry_type,
+        model=settings.analysis_model,
+        outcome="success",
+    )
     return entry
 
 
@@ -330,13 +432,11 @@ async def list_entries(
     user=Depends(get_current_user),
     db: Client = Depends(get_db_client),
 ):
-    """Return all entries for the current user, newest first."""
-    result = (
+    result = await execute_async(
         db.table("entries")
         .select("id, entry_type, raw_text, analysis, created_at")
         .eq("user_id", user.id)
         .order("created_at", desc=True)
-        .execute()
     )
     return result.data or []
 
@@ -346,8 +446,8 @@ async def unlock_progress(
     user=Depends(get_current_user),
     db: Client = Depends(get_db_client),
 ):
-    """Returns current unlock gate progress for the LockedOverlay UI."""
     from app.services.unlock import get_unlock_progress
+
     return await get_unlock_progress(user.id, db)
 
 
@@ -357,15 +457,4 @@ async def get_entry(
     user=Depends(get_current_user),
     db: Client = Depends(get_db_client),
 ):
-    """Return a single entry with full analysis. 404 if not found or belongs to another user."""
-    result = (
-        db.table("entries")
-        .select("*")
-        .eq("id", entry_id)
-        .eq("user_id", user.id)
-        .maybe_single()
-        .execute()
-    )
-    if not result.data:
-        raise HTTPException(status_code=404, detail="Entry not found")
-    return result.data
+    return await _fetch_entry(entry_id, user.id, db)

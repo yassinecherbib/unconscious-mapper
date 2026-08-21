@@ -12,10 +12,18 @@ from google import genai
 from google.genai import types
 
 from app.config import settings
+from app.db_utils import execute_async
 from app.models import Complex
 from app.prompts.complex_detector import build_complex_detector_prompt
 
-_client = genai.Client(api_key=settings.gemini_api_key)
+_client: genai.Client | None = None
+
+
+def _get_client():
+    global _client
+    if _client is None:
+        _client = genai.Client(api_key=settings.gemini_api_key)
+    return _client
 
 
 def parse_and_map_complexes(raw_json_str: str) -> list[Complex]:
@@ -81,12 +89,11 @@ async def detect_and_store_complexes(user_id: str, db) -> list[Complex]:
     5. Insert fresh complex rows with full schema
     Returns the list of detected complexes.
     """
-    edges_result = (
+    edges_result = await execute_async(
         db.table("symbol_edges")
         .select("symbol_a, symbol_b, weight, avg_intensity, avg_valence, dominant_emotion")
         .eq("user_id", user_id)
         .order("weight", desc=True)
-        .execute()
     )
 
     if not edges_result.data:
@@ -103,7 +110,7 @@ async def detect_and_store_complexes(user_id: str, db) -> list[Complex]:
     prompt = build_complex_detector_prompt(edges)
 
     try:
-        response = await _client.aio.models.generate_content(
+        response = await _get_client().aio.models.generate_content(
             model="gemma-4-26b-a4b-it",
             contents=prompt,
             config=types.GenerateContentConfig(
@@ -124,7 +131,7 @@ async def detect_and_store_complexes(user_id: str, db) -> list[Complex]:
     complexes = parse_and_map_complexes(response.text)
 
     # DELETE + INSERT (clean recompute)
-    db.table("complexes").delete().eq("user_id", user_id).execute()
+    await execute_async(db.table("complexes").delete().eq("user_id", user_id))
 
     rows = [
         {
@@ -142,6 +149,6 @@ async def detect_and_store_complexes(user_id: str, db) -> list[Complex]:
         for c in complexes
     ]
     if rows:
-        db.table("complexes").insert(rows).execute()
+        await execute_async(db.table("complexes").insert(rows))
 
     return complexes

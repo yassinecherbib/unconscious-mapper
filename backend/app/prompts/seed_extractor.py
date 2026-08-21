@@ -32,7 +32,9 @@ Priority rules (apply in order):
 
 Known symbols from this user's history: {known}
 
-Message: "{user_message}"
+--- BEGIN USER MESSAGE ---
+{user_message}
+--- END USER MESSAGE ---
 
 Return ONLY a JSON array of strings. Example: ["water", "shadow", "old man"]
 No explanation. No markdown. No preamble.

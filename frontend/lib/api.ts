@@ -1,6 +1,11 @@
 import { createClient } from "@/lib/supabase/client";
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+const configuredApiUrl = process.env.NEXT_PUBLIC_API_URL;
+if (!configuredApiUrl) {
+  throw new Error("NEXT_PUBLIC_API_URL is required");
+}
+const API_URL = configuredApiUrl.replace(/\/$/, "");
+let backendWarm = false;
 
 /** Get the current user's access token from the browser session. */
 async function getToken(): Promise<string | null> {
@@ -16,11 +21,14 @@ type ApiFetchOptions = RequestInit & {
   timeoutMs?: number;
 };
 
-const DEFAULT_TIMEOUT_MS = 60000;
+const DEFAULT_TIMEOUT_MS = 40000;
 
 async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): Promise<T> {
   const { timeoutMs = DEFAULT_TIMEOUT_MS, ...fetchOptions } = options;
   const token = await getToken();
+  if (!token) {
+    throw new Error("Your session has expired. Please sign in again.");
+  }
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -41,7 +49,9 @@ async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): Promise
       let detail = "Request failed";
       try {
         const err = await res.json();
-        detail = err.detail ?? `HTTP ${res.status}`;
+        detail = typeof err.detail === "string"
+          ? err.detail
+          : err.detail?.message ?? `HTTP ${res.status}`;
       } catch {
         try {
           const text = await res.text();
@@ -70,21 +80,43 @@ async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): Promise
 
 /** Typed API surface — used by all client components. */
 export const api = {
+  system: {
+    health: async () => {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 90000);
+      try {
+        const response = await fetch(`${API_URL}/health`, {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (!response.ok) throw new Error("Analysis service is unavailable");
+        backendWarm = true;
+        return response.json() as Promise<{ status: string; version: string }>;
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    },
+  },
   entries: {
     create: (data: { raw_text: string; entry_type: string }) =>
       apiFetch<{ entry_id: string; amplification_questions: AmplificationQuestion[] }>("/entries", {
         method: "POST",
         body: JSON.stringify(data),
-        timeoutMs: 90000,
+        timeoutMs: backendWarm ? 40000 : 90000,
       }),
     amplify: (data: { entry_id: string; personal_associations: Record<string, string> }) =>
       apiFetch<Entry>("/entries/amplify", {
         method: "POST",
         body: JSON.stringify(data),
-        timeoutMs: 240000,
+        timeoutMs: 40000,
       }),
     list: () => apiFetch<Entry[]>("/entries"),
     get: (id: string) => apiFetch<Entry>(`/entries/${id}`),
+    getConsent: () => apiFetch<AiConsent>("/entries/ai-consent"),
+    acceptConsent: (version: string) => apiFetch<AiConsent>("/entries/ai-consent", {
+      method: "POST",
+      body: JSON.stringify({ version }),
+    }),
   },
   graph: {
     get: () => apiFetch<GraphData>("/graph"),
@@ -94,6 +126,54 @@ export const api = {
   },
   chat: {
     getLongitudinal: () => apiFetch<LongitudinalAnalysis>("/chat/longitudinal"),
+    stream: async (message: string, onChunk: (text: string) => void, onDone: () => void, onError: (err: Error) => void) => {
+      const token = await getToken();
+      if (!token) throw new Error("Your session has expired. Please sign in again.");
+      const response = await fetch(`${API_URL}/chat/stream`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ message }),
+      });
+
+      if (!response.ok) {
+        const err = await response.json().catch(() => ({ detail: "Stream request failed" }));
+        throw new Error(err.detail ?? `HTTP ${response.status}`);
+      }
+
+      const reader = response.body?.getReader();
+      if (!reader) throw new Error("No response body");
+
+      const decoder = new TextDecoder();
+      let buffer = "";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
+
+        for (const line of lines) {
+          if (line.startsWith("data: ")) {
+            const data = line.slice(6);
+            if (data === "[DONE]") {
+              onDone();
+              return;
+            }
+            if (data.startsWith("[ERROR]")) {
+              onError(new Error(data.slice(7)));
+              return;
+            }
+            onChunk(data);
+          }
+        }
+      }
+      onDone();
+    },
   }
 };
 
@@ -109,7 +189,7 @@ export interface Entry {
   user_id: string;
   raw_text: string;
   entry_type: "dream" | "psychedelic" | "meditation";
-  analysis: AnalysisResult | null;
+  analysis: AnalysisResult | AnalysisFailure | null;
   created_at: string;
 }
 
@@ -167,7 +247,24 @@ export interface AnalysisResult {
   connections_to_previous: string[];
   symbol_archetype_attributions?: SymbolArchetypeAttribution[];
   integration_risk?: IntegrationRiskResult;
-  error?: string;
+}
+
+export interface AnalysisFailure {
+  error: "analysis_timeout" | "rate_limited" | "provider_unavailable" | "invalid_output" | "analysis_failed";
+  retryable: boolean;
+  message: string;
+}
+
+export interface AiConsent {
+  consented: boolean;
+  version: string;
+  accepted_at?: string | null;
+}
+
+export function isAnalysisFailure(
+  analysis: Entry["analysis"],
+): analysis is AnalysisFailure {
+  return Boolean(analysis && "error" in analysis);
 }
 
 export interface GraphNode {

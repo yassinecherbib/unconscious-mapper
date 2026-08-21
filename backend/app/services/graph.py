@@ -13,6 +13,8 @@ from typing import Any
 
 from supabase import Client
 
+from app.db_utils import execute_async
+
 
 HALF_LIFE_DAYS = 30.0
 LEGACY_INFERENCE_MULTIPLIER = 0.45
@@ -274,19 +276,17 @@ def build_graph_payload(edge_rows: list[dict], entry_rows: list[dict], now: date
 
 
 async def build_graph(user_id: str, db: Client) -> dict:
-    edge_result = (
+    edge_result = await execute_async(
         db.table("symbol_edges")
         .select("symbol_a, symbol_b, weight, entry_ids")
         .eq("user_id", user_id)
-        .execute()
     )
     edge_rows = edge_result.data or []
 
-    entry_result = (
+    entry_result = await execute_async(
         db.table("entries")
         .select("id, analysis, created_at")
         .eq("user_id", user_id)
-        .execute()
     )
     entry_rows = entry_result.data or []
 

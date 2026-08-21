@@ -1,8 +1,8 @@
-import { createServerClient } from "@supabase/ssr";
+﻿import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 
 /**
- * Auth proxy (formerly middleware) — session refresh + route protection.
+ * Auth proxy — session refresh + route protection.
  *
  * Protected routes: /journal, /map, /chat  → redirect to /login if no session
  * Auth routes:      /login, /register      → redirect to /journal if already logged in
@@ -31,7 +31,6 @@ export async function proxy(request: NextRequest) {
     }
   );
 
-  // IMPORTANT: getUser() — not getSession() — to validate server-side
   const {
     data: { user },
   } = await supabase.auth.getUser();

@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { Inter } from "next/font/google";
+import BackendWarmup from "@/app/components/BackendWarmup";
 import "./globals.css";
 
 const inter = Inter({ subsets: ["latin"], variable: "--font-inter" });
@@ -14,6 +15,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
     <html lang="en" suppressHydrationWarning>
       <body className={inter.variable} style={{ fontFamily: "var(--font-inter, Inter), system-ui, sans-serif" }}>
         <div className="nebula-bg" aria-hidden="true" />
+        <BackendWarmup />
         {children}
       </body>
     </html>

@@ -12,6 +12,8 @@ from itertools import combinations
 
 from supabase import Client
 
+from app.db_utils import execute_async
+
 
 def _ordered_pair(a: str, b: str) -> tuple[str, str]:
     """Return the pair sorted alphabetically — enforces the unique constraint."""
@@ -46,15 +48,17 @@ async def upsert_edges(
             # Supabase upsert: on conflict (user_id, symbol_a, symbol_b)
             # we need raw SQL for the increment + array_append behaviour.
             # We use rpc for the atomic upsert.
-            db.rpc(
-                "upsert_symbol_edge",
-                {
-                    "p_user_id": user_id,
-                    "p_symbol_a": sym_a,
-                    "p_symbol_b": sym_b,
-                    "p_entry_id": entry_id,
-                },
-            ).execute()
+            await execute_async(
+                db.rpc(
+                    "upsert_symbol_edge",
+                    {
+                        "p_user_id": user_id,
+                        "p_symbol_a": sym_a,
+                        "p_symbol_b": sym_b,
+                        "p_entry_id": entry_id,
+                    },
+                )
+            )
         except Exception as exc:
             # Edge failure must NOT fail the entry — log and continue
             print(f"[edges] upsert failed for ({sym_a}, {sym_b}): {exc}")

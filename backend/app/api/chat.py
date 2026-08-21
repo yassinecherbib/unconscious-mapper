@@ -7,7 +7,8 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from supabase import Client
 
-from app.dependencies import get_current_user, get_db_client
+from app.db_utils import execute_async
+from app.dependencies import check_rate_limit_v2, get_current_user, get_db_client
 from app.services.chat import stream_chat_response
 
 router = APIRouter()
@@ -37,13 +38,15 @@ async def chat_stream(
     Frontend: use fetch + ReadableStream, NOT EventSource.
     EventSource cannot send Authorization headers.
     """
+    # Rate limit check
+    await check_rate_limit_v2(user.id, "chat")
+
     # Gate check
-    profile_result = (
+    profile_result = await execute_async(
         db.table("profiles")
         .select("chat_unlocked")
         .eq("id", user.id)
         .maybe_single()
-        .execute()
     )
     if not profile_result.data or not profile_result.data.get("chat_unlocked"):
         raise HTTPException(
@@ -68,14 +71,13 @@ async def get_longitudinal(
     Includes the season_signal so the UI can contextually frame the output.
     Returns 404 if no analysis has been computed yet.
     """
-    result = (
+    result = await execute_async(
         db.table("longitudinal_analyses")
         .select("result, season_signal, trigger_reasons, created_at")
         .eq("user_id", user.id)
         .order("created_at", desc=True)
         .limit(1)
         .maybe_single()
-        .execute()
     )
     if not result.data:
         raise HTTPException(

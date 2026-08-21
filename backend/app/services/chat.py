@@ -19,7 +19,14 @@ from app.config import settings
 from app.prompts.persona import build_persona_prompt
 from app.services.retrieval import get_topology_context
 
-_client = genai.Client(api_key=settings.gemini_api_key)
+_client: genai.Client | None = None
+
+
+def _get_client():
+    global _client
+    if _client is None:
+        _client = genai.Client(api_key=settings.gemini_api_key)
+    return _client
 
 
 async def stream_chat_response(user_id: str, user_message: str, db):
@@ -39,7 +46,7 @@ async def stream_chat_response(user_id: str, user_message: str, db):
 
     # 3. Stream Gemma response
     try:
-        async with _client.aio.models.generate_content_stream(
+        stream = await _get_client().aio.models.generate_content_stream(
             model="gemma-4-26b-a4b-it",
             contents=user_turn,
             config=types.GenerateContentConfig(
@@ -47,10 +54,10 @@ async def stream_chat_response(user_id: str, user_message: str, db):
                 max_output_tokens=1000,
                 temperature=0.75,
             ),
-        ) as stream:
-            async for chunk in stream:
-                if chunk.text:
-                    yield f"data: {chunk.text}\n\n"
+        )
+        async for chunk in stream:
+            if chunk.text:
+                yield f"data: {chunk.text}\n\n"
     except Exception as exc:
         yield f"data: [ERROR] {str(exc)}\n\n"
 

@@ -4,6 +4,7 @@ import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import EntryForm from "@/app/components/EntryForm";
 import EntryCard from "@/app/components/EntryCard";
+import AiConsentGate from "@/app/components/AiConsentGate";
 import { api, type Entry } from "@/lib/api";
 
 export default function JournalPage() {
@@ -60,10 +61,12 @@ export default function JournalPage() {
         <h2 style={{ fontSize: 14, fontWeight: 600, color: "var(--text-secondary)", margin: "0 0 20px", letterSpacing: "0.05em", textTransform: "uppercase" }}>
           New entry
         </h2>
-        <EntryForm onComplete={(entry) => {
-          setEntries((prev) => [entry, ...prev]);
-          router.push(`/journal/${entry.id}`);
-        }} />
+        <AiConsentGate>
+          <EntryForm onComplete={(entry) => {
+            setEntries((prev) => [entry, ...prev]);
+            router.push(`/journal/${entry.id}`);
+          }} />
+        </AiConsentGate>
       </section>
 
       {/* Entry list */}

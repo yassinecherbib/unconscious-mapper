@@ -1,8 +1,9 @@
 """
 FastAPI dependencies:
-  - get_current_user   — validates JWT, returns Supabase user object
-  - get_db_client      — returns a user-scoped Supabase client
-  - check_rate_limit   — in-memory sliding-window rate limiter (5 entries/hour)
+  - get_current_user      — validates JWT, returns Supabase user object
+  - get_db_client         — returns a user-scoped Supabase client
+  - check_rate_limit      — legacy wrapper for entry submission rate limit
+  - check_rate_limit_v2   — general-purpose sliding-window rate limiter
 """
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -12,11 +13,23 @@ from supabase import Client
 
 from app.database import get_supabase_admin, get_user_client
 
-# Initialised once at startup — used only for auth.get_user()
-_admin = get_supabase_admin()
+_admin: Client | None = None
 
-# In-memory rate-limit state: { user_id: [timestamp, ...] }
-_entry_timestamps: dict[str, list[datetime]] = defaultdict(list)
+
+def _get_admin() -> Client:
+    global _admin
+    if _admin is None:
+        _admin = get_supabase_admin()
+    return _admin
+
+# Rate limit config per endpoint
+RATE_LIMITS: dict[str, tuple[int, int]] = {
+    "entries": (5, 3600),    # 5 per hour
+    "chat": (30, 3600),      # 30 messages per hour
+    "amplify": (10, 3600),   # 10 per hour
+}
+
+_rate_limiter_state: dict[tuple[str, str], list[datetime]] = defaultdict(list)
 
 
 def _extract_token(authorization: str) -> str:
@@ -29,7 +42,7 @@ async def get_current_user(authorization: str = Header(...)):
     """Validate the Supabase JWT and return the authenticated user object."""
     token = _extract_token(authorization)
     try:
-        result = _admin.auth.get_user(token)
+        result = _get_admin().auth.get_user(token)
         if not result.user:
             raise HTTPException(status_code=401, detail="Invalid or expired token")
         return result.user
@@ -45,16 +58,29 @@ async def get_db_client(authorization: str = Header(...)) -> Client:
     return get_user_client(token)
 
 
-def check_rate_limit(user_id: str) -> None:
-    """Sliding-window rate limit: max 5 entry submissions per user per hour."""
+async def check_rate_limit_v2(user_id: str, endpoint: str) -> None:
+    """General-purpose rate limiter. endpoint must be a key in RATE_LIMITS."""
+    if endpoint not in RATE_LIMITS:
+        return  # No limit configured for this endpoint
+
+    max_requests, window_seconds = RATE_LIMITS[endpoint]
     now = datetime.now(timezone.utc)
-    window_start = now - timedelta(hours=1)
-    _entry_timestamps[user_id] = [
-        t for t in _entry_timestamps[user_id] if t > window_start
+    window_start = now - timedelta(seconds=window_seconds)
+    key = (user_id, endpoint)
+
+    _rate_limiter_state[key] = [
+        t for t in _rate_limiter_state[key] if t > window_start
     ]
-    if len(_entry_timestamps[user_id]) >= 5:
+
+    if len(_rate_limiter_state[key]) >= max_requests:
         raise HTTPException(
             status_code=429,
-            detail="Rate limit exceeded: maximum 5 entries per hour",
+            detail=f"Rate limit exceeded for {endpoint}: maximum {max_requests} per {window_seconds//60} minutes",
         )
-    _entry_timestamps[user_id].append(now)
+
+    _rate_limiter_state[key].append(now)
+
+
+async def check_rate_limit(user_id: str) -> None:
+    """Legacy wrapper — entry submission rate limit."""
+    await check_rate_limit_v2(user_id, "entries")

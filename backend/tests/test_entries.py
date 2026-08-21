@@ -1,6 +1,9 @@
 import asyncio
 import unittest
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from pydantic import ValidationError
 
 from fastapi import BackgroundTasks
 
@@ -8,10 +11,13 @@ from app.api.entries import (
     AmplifyBody,
     EntryCreate,
     _clean_personal_associations,
+    _relevant_saved_associations,
     amplify_entry,
     create_entry,
 )
 import app.api.entries as entries_module
+from app.models import AnalysisResult, Symbol
+from app.services.analysis import AnalysisServiceError
 
 
 class _Result:
@@ -91,7 +97,31 @@ class _CreateDb:
         raise AssertionError(f"unexpected table call: {name}")
 
 
+class _NoopBuilder:
+    def __getattr__(self, name):
+        return lambda *args, **kwargs: self
+
+
+class _NoopDb:
+    def table(self, *args, **kwargs):
+        return _NoopBuilder()
+
+    def rpc(self, *args, **kwargs):
+        return _NoopBuilder()
+
+
 class EntryRouteTests(unittest.TestCase):
+    def setUp(self):
+        self.original_require_consent = entries_module._require_ai_consent
+
+        async def allow_consent(*args, **kwargs):
+            return None
+
+        entries_module._require_ai_consent = allow_consent
+
+    def tearDown(self):
+        entries_module._require_ai_consent = self.original_require_consent
+
     def test_clean_personal_associations_drops_blank_answers(self):
         self.assertEqual(
             _clean_personal_associations({
@@ -100,6 +130,21 @@ class EntryRouteTests(unittest.TestCase):
                 "": "ignored",
             }),
             {"one male": "disappointed"},
+        )
+
+    def test_entry_length_boundary_preserves_near_5000_character_dreams(self):
+        self.assertEqual(len(EntryCreate(raw_text="x" * 5000, entry_type="dream").raw_text), 5000)
+        with self.assertRaises(ValidationError):
+            EntryCreate(raw_text="x" * 5001, entry_type="dream")
+
+    def test_retry_recovers_only_relevant_saved_associations(self):
+        rows = [
+            {"symbol": "black dog", "meaning": "my father's depression"},
+            {"symbol": "ocean", "meaning": "freedom"},
+        ]
+        self.assertEqual(
+            _relevant_saved_associations("The BLACK DOG returned.", rows),
+            {"black dog": "my father's depression"},
         )
 
     def test_amplify_returns_existing_successful_analysis_without_side_effects(self):
@@ -145,6 +190,122 @@ class EntryRouteTests(unittest.TestCase):
             entries_module.get_amplification_questions = original
 
         self.assertEqual(result, {"entry_id": "entry-1", "amplification_questions": []})
+
+    def test_failed_analysis_stops_all_downstream_work(self):
+        entry = {
+            "id": "entry-failure",
+            "user_id": "user-failure",
+            "raw_text": "A door would not open.",
+            "entry_type": "dream",
+            "analysis": None,
+            "created_at": "2026-08-22T00:00:00Z",
+        }
+        failure = AnalysisServiceError(
+            "analysis_timeout",
+            True,
+            "Analysis reached its time limit. Your entry is saved and can be retried.",
+            "timeout",
+        )
+        failed_entry = {**entry, "analysis": failure.failure.model_dump()}
+        background = BackgroundTasks()
+
+        with (
+            patch.object(entries_module, "_fetch_entry", AsyncMock(return_value=entry)),
+            patch.object(
+                entries_module,
+                "execute_async",
+                AsyncMock(side_effect=[_Result([]), _Result([])]),
+            ),
+            patch.object(entries_module, "run_extraction", AsyncMock(side_effect=failure)),
+            patch.object(entries_module, "_store_failure", AsyncMock(return_value=failed_entry)) as store,
+            patch.object(entries_module, "upsert_edges", AsyncMock()) as edges,
+            patch.object(entries_module, "check_and_unlock", AsyncMock()) as unlock,
+        ):
+            result = asyncio.run(
+                amplify_entry(
+                    AmplifyBody(entry_id=entry["id"]),
+                    background,
+                    user=SimpleNamespace(id=entry["user_id"]),
+                    db=_NoopDb(),
+                )
+            )
+
+        self.assertEqual(result, failed_entry)
+        store.assert_awaited_once()
+        edges.assert_not_awaited()
+        unlock.assert_not_awaited()
+        self.assertEqual(len(background.tasks), 0)
+
+    def test_successful_retry_finalizes_and_schedules_downstream_once(self):
+        raw_entry = {
+            "id": "entry-success",
+            "user_id": "user-success",
+            "raw_text": "I held my ground before a black dog.",
+            "entry_type": "dream",
+            "analysis": {"error": "analysis_timeout", "retryable": True, "message": "Retry."},
+            "created_at": "2026-08-22T00:00:00Z",
+        }
+        analysis = AnalysisResult(
+            symbols=[Symbol(name="black dog", category="animal", significance="A feared threshold figure.")],
+            archetypes=[],
+            emotions=[],
+            themes=["confrontation"],
+            compensation_axis="The dream tests conscious agency.",
+            ego_strength_signal=4,
+            lysis_assessment="ambiguous",
+            jungian_summary="The dream ego begins to hold a boundary before feared material.",
+            connections_to_previous=[],
+        )
+        successful_entry = {**raw_entry, "analysis": analysis.model_dump()}
+        first_background = BackgroundTasks()
+        second_background = BackgroundTasks()
+
+        with (
+            patch.object(
+                entries_module,
+                "_fetch_entry",
+                AsyncMock(side_effect=[raw_entry, successful_entry, successful_entry]),
+            ),
+            patch.object(
+                entries_module,
+                "execute_async",
+                AsyncMock(
+                    side_effect=[
+                        _Result([]),
+                        _Result([]),
+                        _Result([{"finalized": True, "entry_count": 1}]),
+                    ]
+                ),
+            ) as execute,
+            patch.object(entries_module, "run_extraction", AsyncMock(return_value=analysis)) as extract,
+            patch.object(entries_module, "upsert_edges", AsyncMock()) as edges,
+            patch.object(entries_module, "check_and_unlock", AsyncMock(return_value=False)) as unlock,
+        ):
+            first = asyncio.run(
+                amplify_entry(
+                    AmplifyBody(entry_id=raw_entry["id"]),
+                    first_background,
+                    user=SimpleNamespace(id=raw_entry["user_id"]),
+                    db=_NoopDb(),
+                )
+            )
+            second = asyncio.run(
+                amplify_entry(
+                    AmplifyBody(entry_id=raw_entry["id"]),
+                    second_background,
+                    user=SimpleNamespace(id=raw_entry["user_id"]),
+                    db=_NoopDb(),
+                )
+            )
+
+        self.assertEqual(first, successful_entry)
+        self.assertEqual(second, successful_entry)
+        extract.assert_awaited_once()
+        edges.assert_awaited_once()
+        unlock.assert_awaited_once()
+        self.assertEqual(execute.await_count, 3)
+        self.assertEqual(len(first_background.tasks), 2)
+        self.assertEqual(len(second_background.tasks), 0)
 
 
 if __name__ == "__main__":

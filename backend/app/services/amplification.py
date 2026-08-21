@@ -1,33 +1,32 @@
-"""
-Amplification Service
+"""Fast amplification question generation with a deterministic fallback."""
 
-Runs the amplification pre-analysis call when a user submits a new entry.
-Returns questions about personally ambiguous symbols for the user to answer
-before the main extraction runs.
-
-Flow:
-  1. entries router calls get_amplification_questions()
-  2. Questions are returned to the frontend immediately (before extraction)
-  3. Frontend shows them; user answers or skips
-  4. Frontend calls POST /entries/amplify with answers
-  5. entries router calls run_extraction() with personal_associations included
-"""
-import json
 import asyncio
+import json
+import logging
 import re
+from time import perf_counter
+from typing import Any
 
 from google import genai
 from google.genai import types
 
 from app.config import settings
-from app.prompts.amplification import build_amplification_prompt, build_extractor_with_amplification
 from app.models import AmplificationResult
+from app.prompts.amplification import build_amplification_prompt, build_extractor_with_amplification
 
-_client = genai.Client(api_key=settings.gemini_api_key)
+_client: genai.Client | None = None
+_logger = logging.getLogger("uvicorn.error")
 
-AMPLIFICATION_MODEL = "gemini-3.1-flash-lite"
-AMPLIFICATION_TIMEOUT_SECONDS = 20
-AMPLIFICATION_REQUEST_TIMEOUT_MS = 19000
+
+def _get_client():
+    global _client
+    if _client is None:
+        _client = genai.Client(api_key=settings.gemini_api_key)
+    return _client
+
+AMPLIFICATION_MODEL = "gemini-3.5-flash-lite"
+AMPLIFICATION_TIMEOUT_SECONDS = 7
+AMPLIFICATION_REQUEST_TIMEOUT_MS = 6_500
 
 _FALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
@@ -53,60 +52,22 @@ _FALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 
-def _load_json_from_model_text(raw_json_str: str):
-    text = raw_json_str.strip()
-
-    if text.startswith("```"):
-        text = text.removeprefix("```json").removeprefix("```").strip()
-        if text.endswith("```"):
-            text = text[:-3].strip()
-
-    decoder = json.JSONDecoder()
-    for idx, char in enumerate(text):
-        if char not in "[{":
-            continue
-        try:
-            data, _ = decoder.raw_decode(text[idx:])
-            return data
-        except json.JSONDecodeError:
-            continue
-
-    return json.loads(text)
+def _log_event(**fields: Any) -> None:
+    _logger.info(json.dumps({"event": "ai_processing", **fields}, sort_keys=True))
 
 
-def parse_and_map_amplification_result(raw_json_str: str) -> list[dict]:
-    try:
-        data = _load_json_from_model_text(raw_json_str)
-        if isinstance(data, list):
-            questions = data
-        elif isinstance(data, dict):
-            questions = data.get("symbols_to_amplify") or data.get("symbols") or data.get("questions") or []
-        else:
-            questions = []
-
-        if not isinstance(questions, list):
-            questions = []
-
-        mapped = []
-        for q in questions:
-            if isinstance(q, dict):
-                symbol = q.get("symbol") or q.get("name") or ""
-                question = q.get("question") or q.get("text") or q.get("prompt") or ""
-                if symbol and question:
-                    mapped.append({"symbol": symbol, "question": question})
-        return mapped
-    except Exception as exc:
-        print(f"[amplification] failed to parse JSON: {exc}")
-        return []
+def parse_amplification_result(raw_json: str) -> list[dict[str, str]]:
+    result = AmplificationResult.model_validate_json(raw_json)
+    return [question.model_dump() for question in result.symbols_to_amplify]
 
 
 def _fallback_amplification_questions(
     raw_text: str,
     known_personal_symbols: dict[str, str],
     limit: int = 3,
-) -> list[dict]:
+) -> list[dict[str, str]]:
     known = {symbol.lower().strip() for symbol in known_personal_symbols}
-    questions: list[dict] = []
+    questions: list[dict[str, str]] = []
     seen: set[str] = set()
 
     for pattern, question_template in _FALLBACK_PATTERNS:
@@ -127,12 +88,24 @@ def _fallback_amplification_questions(
 
 
 def _fallback_with_log(
-    reason: str,
+    category: str,
     raw_text: str,
     known_personal_symbols: dict[str, str],
-) -> list[dict]:
+    entry_type: str,
+    started_at: float,
+    finish_reason: str | None = None,
+) -> list[dict[str, str]]:
     questions = _fallback_amplification_questions(raw_text, known_personal_symbols)
-    print(f"[amplification] using fallback questions after {reason}; count={len(questions)}")
+    _log_event(
+        stage="amplification",
+        entry_type=entry_type,
+        model=AMPLIFICATION_MODEL,
+        latency_ms=round((perf_counter() - started_at) * 1000),
+        finish_reason=finish_reason,
+        outcome="fallback",
+        error_category=category,
+        question_count=len(questions),
+    )
     return questions
 
 
@@ -140,45 +113,71 @@ async def get_amplification_questions(
     raw_text: str,
     entry_type: str,
     known_personal_symbols: dict[str, str],
-) -> list[dict]:
-    """
-    Returns a list of {symbol, question} dicts to ask the user.
-    Returns [] if no ambiguous symbols found or if the call fails.
-    """
+) -> list[dict[str, str]]:
     prompt = build_amplification_prompt(raw_text, entry_type, known_personal_symbols)
+    started_at = perf_counter()
+    finish_reason: str | None = None
 
     try:
         response = await asyncio.wait_for(
-            _client.aio.models.generate_content(
+            _get_client().aio.models.generate_content(
                 model=AMPLIFICATION_MODEL,
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
-                    max_output_tokens=300,
-                    temperature=0.2,
+                    response_schema=AmplificationResult,
+                    max_output_tokens=250,
+                    thinking_config=types.ThinkingConfig(thinking_level="minimal"),
                     http_options=types.HttpOptions(timeout=AMPLIFICATION_REQUEST_TIMEOUT_MS),
                 ),
             ),
             timeout=AMPLIFICATION_TIMEOUT_SECONDS,
         )
-        if not response.text:
-            print("[amplification] model returned empty output")
-            return _fallback_with_log("empty model output", raw_text, known_personal_symbols)
-        questions = parse_and_map_amplification_result(response.text)
-        if not questions:
-            return _fallback_with_log("empty parsed model output", raw_text, known_personal_symbols)
+        try:
+            reason = response.candidates[0].finish_reason
+            finish_reason = getattr(reason, "value", None) or getattr(reason, "name", None) or str(reason)
+        except (AttributeError, IndexError, TypeError):
+            finish_reason = None
+
+        parsed = getattr(response, "parsed", None)
+        if isinstance(parsed, AmplificationResult):
+            questions = [item.model_dump() for item in parsed.symbols_to_amplify]
+        elif parsed is not None:
+            questions = [
+                item.model_dump()
+                for item in AmplificationResult.model_validate(parsed).symbols_to_amplify
+            ]
+        elif response.text:
+            questions = parse_amplification_result(response.text)
+        else:
+            return _fallback_with_log(
+                "empty_output", raw_text, known_personal_symbols, entry_type, started_at, finish_reason
+            )
+
+        _log_event(
+            stage="amplification",
+            entry_type=entry_type,
+            model=AMPLIFICATION_MODEL,
+            latency_ms=round((perf_counter() - started_at) * 1000),
+            finish_reason=finish_reason,
+            outcome="success",
+            question_count=len(questions),
+        )
         return questions
     except asyncio.TimeoutError:
-        print(f"[amplification] question generation timed out after {AMPLIFICATION_TIMEOUT_SECONDS}s")
-        return _fallback_with_log("timeout", raw_text, known_personal_symbols)
-    except Exception as exc:
-        print(f"[amplification] question generation failed: {exc}")
-        return _fallback_with_log("model error", raw_text, known_personal_symbols)
+        return _fallback_with_log(
+            "timeout", raw_text, known_personal_symbols, entry_type, started_at, finish_reason
+        )
+    except Exception:
+        return _fallback_with_log(
+            "invalid_or_provider_error",
+            raw_text,
+            known_personal_symbols,
+            entry_type,
+            started_at,
+            finish_reason,
+        )
 
 
 def format_personal_associations(answers: dict[str, str]) -> str:
-    """
-    Formats user's answers into the PERSONAL ASSOCIATIONS block
-    for injection into the extractor prompt.
-    """
     return build_extractor_with_amplification("", answers)

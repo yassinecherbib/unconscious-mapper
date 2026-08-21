@@ -2,7 +2,7 @@
 
 import { useState, useEffect } from "react";
 import { useParams, useRouter } from "next/navigation";
-import { api, type Entry, type AnalysisResult } from "@/lib/api";
+import { api, isAnalysisFailure, type Entry, type AnalysisResult } from "@/lib/api";
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -75,17 +75,14 @@ function Section({ title, children }: { title: string; children: React.ReactNode
 
 // ── main view ─────────────────────────────────────────────────────────────────
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function hasError(a: any): boolean {
-  return a && typeof a === "object" && a.error === "parse_failed";
-}
-
 export default function EntryDetailPage() {
   const { id }   = useParams<{ id: string }>();
   const router   = useRouter();
   const [entry, setEntry] = useState<Entry | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError]     = useState<string | null>(null);
+  const [retrying, setRetrying] = useState(false);
+  const [retryError, setRetryError] = useState<string | null>(null);
 
   useEffect(() => {
     api.entries.get(id)
@@ -125,8 +122,29 @@ export default function EntryDetailPage() {
     );
   }
 
+  const failure = isAnalysisFailure(entry.analysis) ? entry.analysis : null;
   const analysis: AnalysisResult | null =
-    !hasError(entry.analysis) ? (entry.analysis as AnalysisResult | null) : null;
+    entry.analysis && !isAnalysisFailure(entry.analysis) ? entry.analysis : null;
+
+  async function retryAnalysis() {
+    if (!entry) return;
+    setRetrying(true);
+    setRetryError(null);
+    try {
+      const updated = await api.entries.amplify({
+        entry_id: entry.id,
+        personal_associations: {},
+      });
+      setEntry(updated);
+      if (isAnalysisFailure(updated.analysis)) {
+        setRetryError(updated.analysis.message);
+      }
+    } catch (reason: unknown) {
+      setRetryError(reason instanceof Error ? reason.message : "Retry failed");
+    } finally {
+      setRetrying(false);
+    }
+  }
 
   const TYPE_GLYPH: Record<string, string> = {
     dream: "🌙", psychedelic: "🌀", meditation: "◎",
@@ -176,12 +194,22 @@ export default function EntryDetailPage() {
         </Section>
 
         {/* Analysis unavailable */}
-        {!analysis && entry.analysis && hasError(entry.analysis) && (
+        {failure && (
           <div className="glass-card" style={{ padding: "20px 24px", borderColor: "rgba(248,113,113,0.3)" }}>
-            <p style={{ color: "#f87171", fontSize: 13, margin: 0 }}>
-              ⚠ Jungian analysis could not be completed for this entry.
-              The raw text has been preserved.
+            <p role="alert" style={{ color: "#f87171", fontSize: 13, margin: 0 }}>
+              ⚠ {retryError ?? failure.message} The raw text and your personal associations are preserved.
             </p>
+            {failure.retryable && (
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => void retryAnalysis()}
+                disabled={retrying}
+                style={{ marginTop: 14 }}
+              >
+                {retrying ? "Retrying analysis…" : "Retry analysis"}
+              </button>
+            )}
           </div>
         )}
 

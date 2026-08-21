@@ -12,11 +12,19 @@ from google import genai
 from google.genai import types
 
 from app.config import settings
+from app.db_utils import execute_async
 from app.prompts.longitudinal_analyzer import build_longitudinal_analyzer_prompt
 from app.services.season_detector import should_trigger_longitudinal
 from app.models import LongitudinalResult
 
-_client = genai.Client(api_key=settings.gemini_api_key)
+_client: genai.Client | None = None
+
+
+def _get_client():
+    global _client
+    if _client is None:
+        _client = genai.Client(api_key=settings.gemini_api_key)
+    return _client
 
 
 def parse_and_map_longitudinal(raw_json_str: str) -> dict | None:
@@ -45,12 +53,11 @@ async def maybe_run_longitudinal(user_id: str, db) -> dict | None:
     """
     try:
         # Fetch all entries for this user with required fields
-        entries_result = (
+        entries_result = await execute_async(
             db.table("entries")
             .select("id, created_at, entry_type, analysis")
             .eq("user_id", user_id)
             .order("created_at", desc=True)
-            .execute()
         )
 
         raw_entries = entries_result.data or []
@@ -76,13 +83,12 @@ async def maybe_run_longitudinal(user_id: str, db) -> dict | None:
         entries = list(reversed(entries))
 
         # Fetch last analysis timestamp
-        last_result = (
+        last_result = await execute_async(
             db.table("longitudinal_analyses")
             .select("created_at")
             .eq("user_id", user_id)
             .order("created_at", desc=True)
             .limit(1)
-            .execute()
         )
         last_analysis_at = None
         if last_result.data:
@@ -98,7 +104,7 @@ async def maybe_run_longitudinal(user_id: str, db) -> dict | None:
         if not prompt:
             return None
 
-        response = await _client.aio.models.generate_content(
+        response = await _get_client().aio.models.generate_content(
             model="gemma-4-26b-a4b-it",
             contents=prompt,
             config=types.GenerateContentConfig(
@@ -118,12 +124,14 @@ async def maybe_run_longitudinal(user_id: str, db) -> dict | None:
             return None
 
         # Store in longitudinal_analyses table
-        db.table("longitudinal_analyses").insert({
-            "user_id": user_id,
-            "result": result,
-            "season_signal": trigger["season_signal"],
-            "trigger_reasons": trigger["reasons"],
-        }).execute()
+        await execute_async(
+            db.table("longitudinal_analyses").insert({
+                "user_id": user_id,
+                "result": result,
+                "season_signal": trigger["season_signal"],
+                "trigger_reasons": trigger["reasons"],
+            })
+        )
 
         return result
 

@@ -1,184 +1,127 @@
-"""
-Phase 2 — AI Extraction Service
+"""Deadline-bound, schema-constrained Gemini analysis service."""
 
-Calls Gemma (gemma-4-26b-a4b-it) via google-genai SDK, validates the response
-against the AnalysisResult Pydantic model, and returns a validated result.
-
-Key design decisions:
-  - Runs without response_schema on GenerateContentConfig to avoid constrained
-    decoding timeouts in gemma-4-26b-a4b-it.
-  - Employs response_mime_type="application/json" and explicit JSON format prompt.
-  - Manually parses and maps returned JSON keys to guarantee structural validity
-    and robustly handle minor key name discrepancies.
-"""
+import asyncio
 import json
+import logging
+from time import perf_counter
+from typing import Any
+from uuid import UUID
+
 from google import genai
 from google.genai import types
+from pydantic import ValidationError
 
 from app.config import settings
-from app.models import AnalysisResult, Symbol, Archetype, Emotion, SymbolArchetypeAttribution
+from app.models import AnalysisFailure, AnalysisResult
 from app.prompts.extractor import build_extractor_prompt
 
-# Initialised once — thread-safe for FastAPI's async context
-_client = genai.Client(api_key=settings.gemini_api_key)
+ANALYSIS_TIMEOUT_SECONDS = 30
+ANALYSIS_REQUEST_TIMEOUT_MS = 29_000
+
+_client: genai.Client | None = None
+_logger = logging.getLogger("uvicorn.error")
 
 
-def parse_and_map_analysis_result(raw_json_str: str) -> AnalysisResult:
-    """
-    Robustly parse the JSON string, mapping various key name variations
-    sometimes outputted by the model to the expected Pydantic schema keys.
-    """
-    data = json.loads(raw_json_str)
+def _get_client():
+    global _client
+    if _client is None:
+        _client = genai.Client(api_key=settings.gemini_api_key)
+    return _client
 
-    # If model wrapped the result in a list/array, extract the first object
-    if isinstance(data, list):
-        if len(data) > 0:
-            data = data[0]
-        else:
-            raise ValueError("Parsed JSON list is empty")
 
-    if not isinstance(data, dict):
-        raise ValueError(f"Expected JSON object, got {type(data)}")
+class AnalysisServiceError(Exception):
+    def __init__(self, error: str, retryable: bool, message: str, category: str):
+        super().__init__(message)
+        self.failure = AnalysisFailure(error=error, retryable=retryable, message=message)
+        self.category = category
 
-    # 1. Map symbols
-    symbols_raw = data.get("symbols", [])
-    if not isinstance(symbols_raw, list):
-        symbols_raw = []
-    mapped_symbols = []
-    for s in symbols_raw:
-        if isinstance(s, dict):
-            name = s.get("name") or s.get("symbol") or s.get("term") or ""
-            category = s.get("category") or "object"
-            significance = s.get("significance") or s.get("note") or s.get("meaning") or ""
-            mapped_symbols.append(Symbol(name=name, category=category, significance=significance))
 
-    # 2. Map archetypes
-    archetypes_raw = data.get("archetypes", [])
-    if not isinstance(archetypes_raw, list):
-        archetypes_raw = []
-    mapped_archetypes = []
-    for a in archetypes_raw:
-        if isinstance(a, dict):
-            name = a.get("name") or a.get("archetype") or ""
-            confidence = a.get("confidence")
-            try:
-                confidence = float(confidence) if confidence is not None else 0.5
-            except (ValueError, TypeError):
-                confidence = 0.5
-            evidence = a.get("evidence") or a.get("citation") or ""
-            projection_status = a.get("projection_status") or a.get("type") or a.get("projection") or "ambiguous"
-            mapped_archetypes.append(Archetype(
-                name=name,
-                confidence=confidence,
-                evidence=evidence,
-                projection_status=projection_status
-            ))
+def _safe_finish_reason(response: Any) -> str | None:
+    try:
+        reason = response.candidates[0].finish_reason
+    except (AttributeError, IndexError, TypeError):
+        return None
+    return getattr(reason, "value", None) or getattr(reason, "name", None) or str(reason)
 
-    # 3. Map emotions
-    emotions_raw = data.get("emotions", [])
-    if not isinstance(emotions_raw, list):
-        emotions_raw = []
-    mapped_emotions = []
-    for e in emotions_raw:
-        if isinstance(e, dict):
-            name = e.get("name") or e.get("emotion") or ""
-            valence = e.get("valence")
-            try:
-                valence = float(valence) if valence is not None else 0.0
-            except (ValueError, TypeError):
-                valence = 0.0
-            intensity = e.get("intensity")
-            try:
-                intensity = float(intensity) if intensity is not None else 0.5
-            except (ValueError, TypeError):
-                intensity = 0.5
-            mapped_emotions.append(Emotion(name=name, valence=valence, intensity=intensity))
 
-    # 4. Map symbol -> archetype attributions
-    attributions_raw = (
-        data.get("symbol_archetype_attributions")
-        or data.get("symbol_archetypes")
-        or data.get("archetype_attributions")
-        or []
+def _log_event(**fields: Any) -> None:
+    _logger.info(json.dumps({"event": "ai_processing", **fields}, sort_keys=True))
+
+
+def _provider_error(exc: Exception) -> AnalysisServiceError:
+    status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    text = f"{type(exc).__name__} {exc}".upper()
+    if status == 429 or "429" in text or "RESOURCE_EXHAUSTED" in text or "QUOTA" in text:
+        return AnalysisServiceError(
+            "rate_limited",
+            True,
+            "The free analysis quota is temporarily busy. Your entry is saved; please retry shortly.",
+            "quota",
+        )
+    if status in {500, 502, 503, 504} or any(
+        marker in text for marker in ("UNAVAILABLE", "CONNECTION", "NETWORK", "SERVERERROR")
+    ):
+        return AnalysisServiceError(
+            "provider_unavailable",
+            True,
+            "The analysis service is temporarily unavailable. Your entry is saved and can be retried.",
+            "provider_unavailable",
+        )
+    return AnalysisServiceError(
+        "analysis_failed",
+        True,
+        "Analysis could not finish. Your entry is saved and can be retried.",
+        "provider_error",
     )
-    if not isinstance(attributions_raw, list):
-        attributions_raw = []
-    mapped_attributions = []
-    for item in attributions_raw:
-        if not isinstance(item, dict):
-            continue
-        symbol = item.get("symbol") or item.get("name") or item.get("source") or ""
-        archetype = item.get("archetype") or item.get("target") or item.get("archetype_name") or ""
-        confidence = item.get("confidence")
-        try:
-            confidence = float(confidence) if confidence is not None else 0.5
-        except (ValueError, TypeError):
-            confidence = 0.5
-        confidence = max(0.0, min(1.0, confidence))
-        evidence = item.get("evidence") or item.get("citation") or item.get("reason") or ""
-        if symbol and archetype:
-            mapped_attributions.append(
-                SymbolArchetypeAttribution(
-                    symbol=str(symbol),
-                    archetype=str(archetype),
-                    confidence=confidence,
-                    evidence=str(evidence),
-                )
-            )
 
-    # 5. Map themes
-    themes = data.get("themes", [])
-    if not isinstance(themes, list):
-        themes = []
-    themes = [str(t) for t in themes]
 
-    # 6. Map compensation axis
-    compensation_axis = data.get("compensation_axis") or data.get("compensation")
-    if compensation_axis is not None:
-        compensation_axis = str(compensation_axis)
+def _is_uuid(value: str) -> bool:
+    try:
+        UUID(value)
+        return True
+    except (TypeError, ValueError, AttributeError):
+        return False
 
-    # 7. Map ego strength signal
-    ego_strength_raw = data.get("ego_strength_signal") or data.get("ego_strength")
-    ego_strength_signal = None
-    if isinstance(ego_strength_raw, dict):
-        ego_strength_raw = ego_strength_raw.get("rating") or ego_strength_raw.get("score")
-    if ego_strength_raw is not None:
-        try:
-            ego_strength_signal = int(ego_strength_raw)
-        except (ValueError, TypeError):
-            ego_strength_signal = None
 
-    # 8. Map lysis assessment
-    lysis_raw = data.get("lysis_assessment")
-    lysis_assessment = None
-    if isinstance(lysis_raw, dict):
-        lysis_raw = lysis_raw.get("status") or lysis_raw.get("value")
-    if lysis_raw is not None:
-        lysis_assessment = str(lysis_raw).lower()
-        if lysis_assessment not in ["resolved", "unresolved", "ambiguous"]:
-            lysis_assessment = "ambiguous"
+def validate_analysis_result(
+    result: AnalysisResult,
+    entry_type: str,
+    previous_entry_ids: set[str] | None = None,
+) -> AnalysisResult:
+    """Enforce cross-field rules that cannot be expressed in the response schema."""
+    if entry_type == "dream" and result.lysis_assessment is None:
+        raise ValueError("Dream analysis omitted lysis_assessment")
 
-    # 9. Map summary
-    jungian_summary = data.get("jungian_summary") or data.get("summary") or ""
+    allowed_previous_ids = {
+        value for value in (previous_entry_ids or set()) if _is_uuid(value)
+    }
+    symbol_names = {symbol.name for symbol in result.symbols}
+    archetype_names = {archetype.name for archetype in result.archetypes}
 
-    # 10. Map connections to previous
-    connections_to_previous = data.get("connections_to_previous") or data.get("connections") or []
-    if not isinstance(connections_to_previous, list):
-        connections_to_previous = []
-    connections_to_previous = [str(c) for c in connections_to_previous]
-
-    return AnalysisResult(
-        symbols=mapped_symbols,
-        archetypes=mapped_archetypes,
-        emotions=mapped_emotions,
-        themes=themes,
-        compensation_axis=compensation_axis,
-        ego_strength_signal=ego_strength_signal,
-        lysis_assessment=lysis_assessment,
-        jungian_summary=jungian_summary,
-        connections_to_previous=connections_to_previous,
-        symbol_archetype_attributions=mapped_attributions,
+    return result.model_copy(
+        update={
+            "lysis_assessment": result.lysis_assessment if entry_type == "dream" else None,
+            "connections_to_previous": [
+                value
+                for value in result.connections_to_previous
+                if value in allowed_previous_ids and _is_uuid(value)
+            ],
+            "symbol_archetype_attributions": [
+                item
+                for item in result.symbol_archetype_attributions
+                if item.symbol in symbol_names and item.archetype in archetype_names
+            ],
+        }
     )
+
+
+def parse_analysis_result(
+    raw_json: str,
+    entry_type: str,
+    previous_entry_ids: set[str] | None = None,
+) -> AnalysisResult:
+    result = AnalysisResult.model_validate_json(raw_json)
+    return validate_analysis_result(result, entry_type, previous_entry_ids)
 
 
 async def run_extraction(
@@ -186,31 +129,98 @@ async def run_extraction(
     entry_type: str,
     previous_entries_summary: str = "",
     personal_associations: str = "",
+    previous_entry_ids: set[str] | None = None,
 ) -> AnalysisResult:
-    """
-    Phase 2: Extract Jungian symbols, archetypes, emotions, and themes from one entry.
-    personal_associations: optional PERSONAL ASSOCIATIONS block from amplification step.
-    Returns a validated AnalysisResult or raises on failure.
-    """
     prompt = build_extractor_prompt(
         raw_text,
         entry_type,
         previous_entries_summary,
         personal_associations=personal_associations,
     )
+    started_at = perf_counter()
+    finish_reason: str | None = None
 
-    response = await _client.aio.models.generate_content(
-        model="gemma-4-26b-a4b-it",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            max_output_tokens=1500,
-            temperature=0.3,
-            http_options=types.HttpOptions(timeout=220000),
-        ),
-    )
+    try:
+        response = await asyncio.wait_for(
+            _get_client().aio.models.generate_content(
+                model=settings.analysis_model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=AnalysisResult,
+                    max_output_tokens=1_800,
+                    thinking_config=types.ThinkingConfig(thinking_level="low"),
+                    http_options=types.HttpOptions(timeout=ANALYSIS_REQUEST_TIMEOUT_MS),
+                ),
+            ),
+            timeout=ANALYSIS_TIMEOUT_SECONDS,
+        )
+        finish_reason = _safe_finish_reason(response)
+        parsed = getattr(response, "parsed", None)
+        if isinstance(parsed, AnalysisResult):
+            result = parsed
+        elif parsed is not None:
+            result = AnalysisResult.model_validate(parsed)
+        elif response.text:
+            result = AnalysisResult.model_validate_json(response.text)
+        else:
+            raise ValueError("Model returned no structured result")
 
-    if not response.text:
-        raise ValueError("Model returned an empty response.")
-
-    return parse_and_map_analysis_result(response.text)
+        result = validate_analysis_result(result, entry_type, previous_entry_ids)
+        _log_event(
+            stage="analysis",
+            entry_type=entry_type,
+            model=settings.analysis_model,
+            latency_ms=round((perf_counter() - started_at) * 1000),
+            finish_reason=finish_reason,
+            outcome="success",
+        )
+        return result
+    except asyncio.TimeoutError as exc:
+        error = AnalysisServiceError(
+            "analysis_timeout",
+            True,
+            "Analysis reached its time limit. Your entry is saved and can be retried.",
+            "timeout",
+        )
+        _log_event(
+            stage="analysis",
+            entry_type=entry_type,
+            model=settings.analysis_model,
+            latency_ms=round((perf_counter() - started_at) * 1000),
+            finish_reason=finish_reason,
+            outcome="failure",
+            error_category=error.category,
+        )
+        raise error from exc
+    except (ValidationError, ValueError, TypeError) as exc:
+        error = AnalysisServiceError(
+            "invalid_output",
+            True,
+            "The analysis service returned an incomplete result. Your entry is saved and can be retried.",
+            "invalid_output",
+        )
+        _log_event(
+            stage="analysis",
+            entry_type=entry_type,
+            model=settings.analysis_model,
+            latency_ms=round((perf_counter() - started_at) * 1000),
+            finish_reason=finish_reason,
+            outcome="failure",
+            error_category=error.category,
+        )
+        raise error from exc
+    except AnalysisServiceError:
+        raise
+    except Exception as exc:
+        error = _provider_error(exc)
+        _log_event(
+            stage="analysis",
+            entry_type=entry_type,
+            model=settings.analysis_model,
+            latency_ms=round((perf_counter() - started_at) * 1000),
+            finish_reason=finish_reason,
+            outcome="failure",
+            error_category=error.category,
+        )
+        raise error from exc

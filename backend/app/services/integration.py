@@ -9,17 +9,26 @@ Trigger condition:
   entry_type == 'psychedelic'
   OR (entry_type == 'meditation' AND ego_strength_signal <= 2)
 """
+import asyncio
 import json
 
 from google import genai
 from google.genai import types
 
 from app.config import settings
+from app.db_utils import execute_async
 from app.prompts.integration_risk import build_integration_risk_prompt
 
 from app.models import IntegrationRiskResult
 
-_client = genai.Client(api_key=settings.gemini_api_key)
+_client: genai.Client | None = None
+
+
+def _get_client():
+    global _client
+    if _client is None:
+        _client = genai.Client(api_key=settings.gemini_api_key)
+    return _client
 
 
 def _should_run(entry_type: str, ego_strength_signal: int | None) -> bool:
@@ -85,13 +94,12 @@ async def run_integration_risk(
         return None
 
     # Fetch last 3 entry summaries for context
-    recent_result = (
+    recent_result = await execute_async(
         db.table("entries")
         .select("analysis")
         .eq("user_id", user_id)
         .order("created_at", desc=True)
         .limit(3)
-        .execute()
     )
     recent_summaries = []
     for row in recent_result.data or []:
@@ -108,20 +116,27 @@ async def run_integration_risk(
     )
 
     try:
-        response = await _client.aio.models.generate_content(
-            model="gemma-4-26b-a4b-it",
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                max_output_tokens=800,
-                temperature=0.2,
-                http_options=types.HttpOptions(timeout=90000),
+        response = await asyncio.wait_for(
+            _get_client().aio.models.generate_content(
+                model=settings.analysis_model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=IntegrationRiskResult,
+                    max_output_tokens=700,
+                    thinking_config=types.ThinkingConfig(thinking_level="low"),
+                    http_options=types.HttpOptions(timeout=15000),
+                ),
             ),
+            timeout=16,
         )
-        if not response.text:
-            print("[integration_risk] model returned empty output")
-            return None
-        return parse_and_map_integration_risk(response.text)
-    except Exception as exc:
-        print(f"[integration_risk] assessment failed: {exc}")
+        parsed = getattr(response, "parsed", None)
+        if isinstance(parsed, IntegrationRiskResult):
+            return parsed.model_dump()
+        if parsed is not None:
+            return IntegrationRiskResult.model_validate(parsed).model_dump()
+        if response.text:
+            return IntegrationRiskResult.model_validate_json(response.text).model_dump()
+        return None
+    except Exception:
         return None

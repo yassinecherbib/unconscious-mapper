@@ -124,10 +124,12 @@ export default function MapPage() {
   const [tooltip, setTooltip] = useState<TooltipState>({ x: 0, y: 0, visible: false, node: null, containerWidth: 320 });
 
   useEffect(() => {
+    let active = true;
     api.graph.get()
-      .then(setGraph)
-      .catch((err: unknown) => setError(err instanceof Error ? err.message : "Failed to load graph"))
-      .finally(() => setLoading(false));
+      .then(data => { if (active) setGraph(data); })
+      .catch((err: unknown) => { if (active) setError(err instanceof Error ? err.message : "Failed to load graph"); })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
   }, []);
 
   const buildGraph = useCallback(() => {

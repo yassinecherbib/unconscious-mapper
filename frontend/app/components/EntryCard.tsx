@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import type { Entry } from "@/lib/api";
+import { isAnalysisFailure, type Entry } from "@/lib/api";
 
 interface Props {
   entry: Entry;
@@ -27,15 +27,11 @@ function excerpt(text: string, max = 160) {
   return text.length > max ? text.slice(0, max).trimEnd() + "…" : text;
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function hasError(a: any): boolean {
-  return a && typeof a === "object" && a.error === "parse_failed";
-}
-
 export default function EntryCard({ entry }: Props) {
   const router     = useRouter();
   const style      = TYPE_STYLES[entry.entry_type] ?? TYPE_STYLES.dream;
-  const analysis   = entry.analysis;
+  const failure    = isAnalysisFailure(entry.analysis) ? entry.analysis : null;
+  const analysis   = entry.analysis && !isAnalysisFailure(entry.analysis) ? entry.analysis : null;
   const summary    = analysis?.jungian_summary ?? "";
   const themes     = analysis?.themes ?? [];
   const symbols    = analysis?.symbols ?? [];
@@ -140,7 +136,7 @@ export default function EntryCard({ entry }: Props) {
       )}
 
       {/* Analysis states */}
-      {!analysis && (
+      {!analysis && !failure && (
         <div style={{ marginTop: 10, display: "flex", alignItems: "center", gap: 6 }}>
           <span style={{
             display: "inline-block", width: 6, height: 6, borderRadius: "50%",
@@ -151,9 +147,9 @@ export default function EntryCard({ entry }: Props) {
         </div>
       )}
 
-      {hasError(analysis) && (
+      {failure && (
         <div style={{ marginTop: 10 }}>
-          <span style={{ fontSize: 11, color: "#f87171" }}>⚠ Analysis unavailable</span>
+          <span style={{ fontSize: 11, color: "#f87171" }}>⚠ Analysis can be retried</span>
         </div>
       )}
     </article>
