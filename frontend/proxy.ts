@@ -18,7 +18,7 @@ export async function proxy(request: NextRequest) {
         getAll() {
           return request.cookies.getAll();
         },
-        setAll(cookiesToSet) {
+        setAll(cookiesToSet, headers) {
           cookiesToSet.forEach(({ name, value }) =>
             request.cookies.set(name, value)
           );
@@ -26,14 +26,28 @@ export async function proxy(request: NextRequest) {
           cookiesToSet.forEach(({ name, value, options }) =>
             supabaseResponse.cookies.set(name, value, options)
           );
+          Object.entries(headers).forEach(([key, value]) => {
+            supabaseResponse.headers.set(key, value);
+          });
         },
       },
     }
   );
 
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const { data: claimsData } = await supabase.auth.getClaims();
+  const claims = claimsData?.claims;
+  const isAuthenticated = Boolean(claims?.sub);
+
+  function redirectWithSession(url: URL) {
+    const response = NextResponse.redirect(url);
+    supabaseResponse.cookies.getAll().forEach(({ name, value, ...options }) => {
+      response.cookies.set(name, value, options);
+    });
+    supabaseResponse.headers.forEach((value, key) => {
+      response.headers.set(key, value);
+    });
+    return response;
+  }
 
   const { pathname } = request.nextUrl;
 
@@ -44,16 +58,16 @@ export async function proxy(request: NextRequest) {
     pathname.startsWith("/map") ||
     pathname.startsWith("/chat");
 
-  if (!user && isDashboardRoute) {
+  if (!isAuthenticated && isDashboardRoute) {
     const url = request.nextUrl.clone();
     url.pathname = "/login";
-    return NextResponse.redirect(url);
+    return redirectWithSession(url);
   }
 
-  if (user && isAuthRoute) {
+  if (isAuthenticated && isAuthRoute) {
     const url = request.nextUrl.clone();
     url.pathname = "/journal";
-    return NextResponse.redirect(url);
+    return redirectWithSession(url);
   }
 
   return supabaseResponse;

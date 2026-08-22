@@ -2,6 +2,8 @@
 
 import { useEffect, useState } from "react";
 
+import Icon from "@/app/components/Icon";
+import { Button, Loader, Notice } from "@/app/components/ui";
 import { api, type AiConsent } from "@/lib/api";
 
 export default function AiConsentGate({ children }: { children: React.ReactNode }) {
@@ -9,6 +11,7 @@ export default function AiConsentGate({ children }: { children: React.ReactNode 
   const [confirmed, setConfirmed] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [requestVersion, setRequestVersion] = useState(0);
 
   useEffect(() => {
     let active = true;
@@ -22,7 +25,7 @@ export default function AiConsentGate({ children }: { children: React.ReactNode 
     return () => {
       active = false;
     };
-  }, []);
+  }, [requestVersion]);
 
   async function accept() {
     if (!consent || !confirmed) return;
@@ -40,52 +43,52 @@ export default function AiConsentGate({ children }: { children: React.ReactNode 
   if (consent?.consented) return children;
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <div>
-        <h3 style={{ color: "#c4b5fd", fontSize: 15, margin: "0 0 8px" }}>
-          Before your first AI analysis
-        </h3>
-        <p style={{ color: "var(--text-secondary)", fontSize: 13, lineHeight: 1.65, margin: 0 }}>
+    <div className="consent-gate">
+      <div className="consent-gate__heading">
+        <span className="consent-gate__icon"><Icon name="network" /></span>
+        <div>
+          <h3>Before your first AI analysis</h3>
+          <p>
           This public beta uses Google&apos;s free Gemini tier. Entries submitted for analysis may be
           used by Google to improve its products. Please avoid submitting anything you do not
           consent to share for this processing. Your choice is recorded with this disclosure version.
-        </p>
-        <a
-          href="https://ai.google.dev/gemini-api/docs/pricing"
-          target="_blank"
-          rel="noreferrer"
-          style={{ display: "inline-block", marginTop: 8, color: "#a78bfa", fontSize: 12 }}
-        >
-          Read Google&apos;s free-tier data policy
-        </a>
+          </p>
+          <a href="https://ai.google.dev/gemini-api/docs/pricing" target="_blank" rel="noreferrer">
+            Read Google&apos;s free-tier data policy <span aria-hidden="true">↗</span>
+          </a>
+        </div>
       </div>
 
       {consent ? (
-        <>
-          <label style={{ display: "flex", alignItems: "flex-start", gap: 10, color: "var(--text-secondary)", fontSize: 13 }}>
+        <div className="consent-gate__action">
+          <label className="checkbox-field">
             <input
               type="checkbox"
               checked={confirmed}
               onChange={(event) => setConfirmed(event.target.checked)}
-              style={{ marginTop: 2 }}
             />
             <span>I understand and consent to this AI processing for the public beta.</span>
           </label>
-          <button
+          <Button
             type="button"
-            className="btn-primary"
+            intent="primary"
+            emphasis="solid"
             onClick={() => void accept()}
             disabled={!confirmed || saving}
-            style={{ alignSelf: "flex-start" }}
+            busy={saving}
           >
             {saving ? "Saving…" : "Accept and continue"}
-          </button>
-        </>
+          </Button>
+        </div>
       ) : !error ? (
-        <p style={{ color: "var(--text-muted)", fontSize: 13, margin: 0 }}>Loading disclosure…</p>
+        <Loader compact label="Loading disclosure…" />
       ) : null}
 
-      {error && <p role="alert" style={{ color: "#f87171", fontSize: 13, margin: 0 }}>{error}</p>}
+      {error ? (
+        <Notice tone="danger" title="Disclosure unavailable" action={<Button type="button" size="sm" onClick={() => { setError(null); setRequestVersion((value) => value + 1); }}>Try again</Button>}>
+          <p>{error}</p>
+        </Notice>
+      ) : null}
     </div>
   );
 }
