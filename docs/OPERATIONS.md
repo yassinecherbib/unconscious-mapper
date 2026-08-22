@@ -19,7 +19,7 @@ Do not put production secrets in the repository. Use Vercel/Render secret stores
 - [ ] Backend tests pass with environment variables supplied.
 - [ ] Dependency audit has no unreviewed high-severity issue.
 - [ ] Supabase migrations are applied in order.
-- [ ] Supabase security advisor has no unresolved function/search-path warnings.
+- [ ] Supabase security advisor has no unresolved function/search-path warnings. The authenticated SECURITY DEFINER notices for `try_unlock_chat`, `finalize_entry_analysis`, and `consume_rate_limit` are intentional: each validates `auth.uid()`, uses an empty search path, and is required to update protected state or an RLS-denied limiter table.
 - [ ] Leaked-password protection is enabled in Supabase Auth.
 - [ ] Supabase Site URL and redirect allowlist contain the production URL and `/journal`.
 - [ ] Render `FRONTEND_URL` exactly matches the production origin.
@@ -80,4 +80,4 @@ Key symptoms and likely causes:
 
 ## Current release notes
 
-The authentication repair and Nocturnal Archive redesign are committed on the release branch and remote `main`. The latest auth-hardening migration is `20260822031532_harden_auth_and_symbol_functions.sql`. The Vercel project may remain protected until the final owner-controlled public-access and Auth dashboard settings are completed.
+The authentication repair and Nocturnal Archive redesign are committed on the release branch and remote `main`. The latest database hardening migrations are the `20260822050713`–`20260822051333` files in `supabase/migrations/`; the remote migration list must match those filenames before release. The Vercel project may remain protected until the final owner-controlled public-access and Auth dashboard settings are completed.

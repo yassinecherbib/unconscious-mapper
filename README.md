@@ -131,7 +131,15 @@ The two-step entry workflow is intentional: the first request stores the raw ent
 
 ## Supabase and migrations
 
-Apply migrations in order from `supabase/migrations/`. The latest migration, `20260822031532_harden_auth_and_symbol_functions.sql`, hardens function search paths and ownership checks while preserving existing RPC signatures.
+Apply migrations in order from `supabase/migrations/`. The security hardening sequence after `20260822031532_harden_auth_and_symbol_functions.sql`:
+
+- `20260822050713_lock_down_profiles_columns.sql` restricts profile writes to consent columns and keeps chat unlocking server-side.
+- `20260822050721_validate_analysis_payloads.sql` validates direct analysis RPC payloads against the backend analysis contract.
+- `20260822050732_persistent_rate_limits.sql` adds an RLS-protected Postgres rate-limit bucket and atomic RPC.
+- `20260822050949_fix_persistent_rate_limits.sql` corrects the atomic upsert and enforces the backend quotas inside the RPC.
+- `20260822051333_use_invoker_for_entry_analysis_helpers.sql` keeps non-privileged entry-analysis helpers under caller RLS.
+
+The rate-limit RPC is intentionally `SECURITY DEFINER` because API roles have no direct access to its bucket table; it validates `auth.uid()`, the endpoint, and the fixed quota before writing.
 
 Important invariants:
 

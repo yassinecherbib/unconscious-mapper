@@ -113,14 +113,23 @@ class _NoopDb:
 class EntryRouteTests(unittest.TestCase):
     def setUp(self):
         self.original_require_consent = entries_module._require_ai_consent
+        self.original_check_rate_limit = entries_module.check_rate_limit
+        self.original_check_rate_limit_v2 = entries_module.check_rate_limit_v2
 
         async def allow_consent(*args, **kwargs):
             return None
 
+        async def allow_request(*args, **kwargs):
+            return None
+
         entries_module._require_ai_consent = allow_consent
+        entries_module.check_rate_limit = allow_request
+        entries_module.check_rate_limit_v2 = allow_request
 
     def tearDown(self):
         entries_module._require_ai_consent = self.original_require_consent
+        entries_module.check_rate_limit = self.original_check_rate_limit
+        entries_module.check_rate_limit_v2 = self.original_check_rate_limit_v2
 
     def test_clean_personal_associations_drops_blank_answers(self):
         self.assertEqual(

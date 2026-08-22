@@ -242,7 +242,7 @@ async def create_entry(
 ):
     request_started_at = perf_counter()
     await _require_ai_consent(user.id, db)
-    await check_rate_limit(user.id)
+    await check_rate_limit(user.id, db)
 
     insert_result = await execute_async(
         db.table("entries").insert(
@@ -298,7 +298,7 @@ async def amplify_entry(
 ):
     request_started_at = perf_counter()
     await _require_ai_consent(user.id, db)
-    await check_rate_limit_v2(user.id, "amplify")
+    await check_rate_limit_v2(user.id, "amplify", db)
 
     entry = await _fetch_entry(body.entry_id, user.id, db)
     entry_id = entry["id"]

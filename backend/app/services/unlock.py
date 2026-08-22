@@ -7,6 +7,11 @@ Checks whether a user has met both unlock conditions:
 
 When both pass for the first time, sets chat_unlocked = true on the profile.
 This check runs server-side after every entry submission — never trusted from frontend.
+
+The gate decision AND the privileged write happen inside the SECURITY DEFINER
+RPC `try_unlock_chat`: profiles.chat_unlocked is not directly writable by
+authenticated roles, so neither this service nor any user-supplied token can
+set it outside the server-side rule.
 """
 from datetime import datetime, timezone
 
@@ -15,47 +20,26 @@ from supabase import Client
 from app.db_utils import execute_async
 
 
+def _rpc_bool(result) -> bool:
+    """Normalize a scalar-boolean RPC result from supabase-py."""
+    data = getattr(result, "data", None)
+    if isinstance(data, list):
+        return bool(data[0]) if data else False
+    return bool(data)
+
+
 async def check_and_unlock(user_id: str, db: Client) -> bool:
     """
     Returns True if chat was just unlocked or was already unlocked.
     Returns False if conditions are not yet met.
+
+    All state reads and the chat_unlocked write are performed atomically by the
+    try_unlock_chat RPC (7 entries + 7 days enforced in SQL).
     """
     result = await execute_async(
-        db.table("profiles")
-        .select("entry_count, first_entry_at, chat_unlocked")
-        .eq("id", user_id)
-        .maybe_single()
+        db.rpc("try_unlock_chat", {"p_user_id": user_id})
     )
-
-    if not result.data:
-        return False
-
-    profile = result.data
-
-    # Already unlocked — nothing to do
-    if profile.get("chat_unlocked"):
-        return True
-
-    entry_count: int = profile.get("entry_count", 0)
-    first_entry_at_str: str | None = profile.get("first_entry_at")
-
-    if entry_count < 7 or not first_entry_at_str:
-        return False
-
-    first_entry_at = datetime.fromisoformat(first_entry_at_str)
-    if first_entry_at.tzinfo is None:
-        first_entry_at = first_entry_at.replace(tzinfo=timezone.utc)
-    else:
-        first_entry_at = first_entry_at.astimezone(timezone.utc)
-
-    days_elapsed = (datetime.now(timezone.utc) - first_entry_at).days
-
-    if days_elapsed < 7:
-        return False
-
-    # Both conditions met — unlock permanently
-    await execute_async(db.table("profiles").update({"chat_unlocked": True}).eq("id", user_id))
-    return True
+    return _rpc_bool(result)
 
 
 async def get_unlock_progress(user_id: str, db: Client) -> dict:

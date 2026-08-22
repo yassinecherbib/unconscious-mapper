@@ -39,7 +39,7 @@ async def chat_stream(
     EventSource cannot send Authorization headers.
     """
     # Rate limit check
-    await check_rate_limit_v2(user.id, "chat")
+    await check_rate_limit_v2(user.id, "chat", db)
 
     # Gate check
     profile_result = await execute_async(
