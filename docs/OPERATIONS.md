@@ -5,7 +5,7 @@
 | Environment | Frontend | Backend | Purpose |
 | --- | --- | --- | --- |
 | Local | `http://localhost:3000` | `http://localhost:8000` | Development and tests |
-| Production | `https://unconscious-mapper-yassinecherbibs-projects.vercel.app` | Render URL stored in Vercel environment variables | Public demo |
+| Production | `https://unconscious-mapper.vercel.app` and `https://unconscious-mapper-yassinecherbibs-projects.vercel.app` | Render URL stored in Vercel environment variables | Public demo |
 
 Do not put production secrets in the repository. Use Vercel/Render secret stores and Supabase project settings.
 

@@ -159,7 +159,7 @@ Production configuration must use:
 
 - `NEXT_PUBLIC_API_URL`: the deployed Render API URL
 - `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`: the project’s public client values
-- Render `FRONTEND_URL`: `https://unconscious-mapper-yassinecherbibs-projects.vercel.app` (no trailing slash)
+- Render `FRONTEND_URL`: `https://unconscious-mapper.vercel.app,https://unconscious-mapper-yassinecherbibs-projects.vercel.app` (comma-separated, no trailing slashes)
 - Render `SUPABASE_URL`, `SUPABASE_KEY`, and `GEMINI_API_KEY`
 
 Release order:
