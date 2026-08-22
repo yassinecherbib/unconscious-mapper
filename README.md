@@ -44,7 +44,7 @@ NEXT_PUBLIC_SUPABASE_URL=https://your-project.supabase.co
 NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=your-publishable-key
 ```
 
-Backend: copy `backend/.env.example` to `backend/.env` and set the Gemini key, Supabase URL/key, and the exact browser origin:
+Backend: copy `backend/.env.example` to `backend/.env` and set the Gemini key, Supabase URL/key, and the explicit browser-origin allowlist. Separate multiple owned production aliases with commas:
 
 ```env
 GEMINI_API_KEY=...

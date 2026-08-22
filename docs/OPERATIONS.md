@@ -22,7 +22,7 @@ Do not put production secrets in the repository. Use Vercel/Render secret stores
 - [ ] Supabase security advisor has no unresolved function/search-path warnings. The authenticated SECURITY DEFINER notices for `try_unlock_chat`, `finalize_entry_analysis`, and `consume_rate_limit` are intentional: each validates `auth.uid()`, uses an empty search path, and is required to update protected state or an RLS-denied limiter table.
 - [ ] Leaked-password protection is enabled in Supabase Auth.
 - [ ] Supabase Site URL and redirect allowlist contain the production URL and `/journal`.
-- [ ] Render `FRONTEND_URL` exactly matches the production origin.
+- [ ] Render `FRONTEND_URL` contains every owned Vercel production alias as a comma-separated explicit allowlist; never use `*`.
 - [ ] Render `/health` returns `{ "status": "ok" }`.
 - [ ] An authenticated API request succeeds from the production frontend.
 
